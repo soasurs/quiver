@@ -1,0 +1,796 @@
+package transport
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/soasurs/quiver/internal/pki"
+)
+
+const (
+	// MaxPlaintextSize bounds Quiver frames inside a single unfragmented UDP packet:
+	// 1380B plaintext + 28B AEAD overhead + 28B IP/UDP = 1436B (<= 1452B PPPoE/typical WAN MTU).
+	MaxPlaintextSize = 1380
+
+	aeadHeaderSize = 12 // 4B SessionID + 8B Counter (also used as GCM Nonce & AAD)
+	aeadTagSize    = 16
+
+	defaultRekeyInterval      = 50 * time.Minute
+	defaultRekeyGrace         = 60 * time.Second
+	defaultSessionIdleTimeout = 45 * time.Second
+	maxPacketsPerKey          = uint64(1) << 32
+
+	hsMagic0          = 0x51
+	hsMagic1          = 0x02
+	hsVersion         = 1
+	hsMsgInit         = 1
+	hsMsgResp         = 2
+	hsChunkHeaderSize = 20 // [0,0,0,0][magic0,magic1][msgType][0][hsID 8B][idx 2B][cnt 2B]
+	hsMaxChunkPayload = 1100
+	hsMaxChunks       = 32
+	hsMaxPending      = 64
+	hsReassembleTTL   = 5 * time.Second
+	hsTimestampSkew   = 120 * time.Second
+	initReplayTTL     = 5 * time.Minute
+	initReplayMaxSize = 1024
+
+	hsInitDomain       = "quiver-pq-hs-v1-init"
+	hsRespDomain       = "quiver-pq-hs-v1-resp"
+	hsTranscriptDomain = "quiver-pq-hs-v1-transcript"
+
+	replayWindowBits  = 2048
+	replayWindowWords = replayWindowBits / 64
+)
+
+var (
+	errBadPacket     = errors.New("transport: malformed packet")
+	errReplayPacket  = errors.New("transport: replayed or stale packet")
+	errKeyExhausted  = errors.New("transport: session key packet limit reached")
+	errBadHandshake  = errors.New("transport: invalid handshake message")
+	errClockSkew     = errors.New("transport: handshake timestamp outside skew window")
+	errInitReplayed  = errors.New("transport: replayed handshake init")
+	errSessionClosed = errors.New("transport: session closed")
+)
+
+// DatagramTooLargeError is returned when a Quiver frame exceeds MaxPlaintextSize.
+type DatagramTooLargeError struct {
+	MaxDatagramPayloadSize int
+}
+
+func (e *DatagramTooLargeError) Error() string {
+	return fmt.Sprintf("transport: datagram exceeds max payload size %d", e.MaxDatagramPayloadSize)
+}
+
+// replayWindow is a 2048-bit sliding anti-replay window guarded by a mutex.
+type replayWindow struct {
+	mu          sync.Mutex
+	initialized bool
+	maxSeq      uint64
+	bitmap      [replayWindowWords]uint64
+}
+
+func (w *replayWindow) isAllowedLocked(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	if !w.initialized || seq > w.maxSeq {
+		return true
+	}
+	diff := w.maxSeq - seq
+	if diff >= replayWindowBits {
+		return false
+	}
+	return (w.bitmap[diff/64] & (uint64(1) << (diff % 64))) == 0
+}
+
+// check performs a read-only pre-check before AEAD decryption.
+func (w *replayWindow) check(seq uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.isAllowedLocked(seq)
+}
+
+// accept commits seq into the window after AEAD authentication succeeds.
+func (w *replayWindow) accept(seq uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.isAllowedLocked(seq) {
+		return false
+	}
+	if !w.initialized {
+		w.initialized = true
+		w.maxSeq = seq
+		w.bitmap[0] = 1
+		return true
+	}
+	if seq > w.maxSeq {
+		shift := seq - w.maxSeq
+		if shift >= replayWindowBits {
+			clear(w.bitmap[:])
+		} else {
+			wordShift := shift / 64
+			bitShift := shift % 64
+			for i := replayWindowWords - 1; i >= 0; i-- {
+				src := i - int(wordShift)
+				var v uint64
+				if src >= 0 {
+					v = w.bitmap[src] << bitShift
+					if bitShift > 0 && src-1 >= 0 {
+						v |= w.bitmap[src-1] >> (64 - bitShift)
+					}
+				}
+				w.bitmap[i] = v
+			}
+		}
+		w.maxSeq = seq
+		w.bitmap[0] |= 1
+		return true
+	}
+	diff := w.maxSeq - seq
+	w.bitmap[diff/64] |= uint64(1) << (diff % 64)
+	return true
+}
+
+// aeadSession represents one authenticated AES-256-GCM directional session pair.
+type aeadSession struct {
+	peerID     uint8
+	rxSID      uint32
+	txSID      uint32
+	rxAEAD     cipher.AEAD
+	txAEAD     cipher.AEAD
+	txCounter  atomic.Uint64
+	replay     replayWindow
+	remoteAddr atomic.Pointer[net.UDPAddr]
+	createdAt  time.Time
+	lastRxNS   atomic.Int64
+	closed     atomic.Bool
+	tracker    *probeTracker
+}
+
+func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
+	if addr == nil {
+		return nil
+	}
+	cp := *addr
+	if addr.IP != nil {
+		cp.IP = append(net.IP(nil), addr.IP...)
+	}
+	return &cp
+}
+
+func (s *aeadSession) encrypt(dst, plaintext []byte) ([]byte, error) {
+	if s.closed.Load() {
+		return nil, errSessionClosed
+	}
+	if len(plaintext) > MaxPlaintextSize {
+		return nil, &DatagramTooLargeError{MaxDatagramPayloadSize: MaxPlaintextSize}
+	}
+	seq := s.txCounter.Add(1)
+	if seq >= maxPacketsPerKey {
+		return nil, errKeyExhausted
+	}
+	need := aeadHeaderSize + len(plaintext) + aeadTagSize
+	if cap(dst) < need {
+		dst = make([]byte, aeadHeaderSize, need)
+	} else {
+		dst = dst[:aeadHeaderSize]
+	}
+	binary.BigEndian.PutUint32(dst[0:4], s.txSID)
+	binary.BigEndian.PutUint64(dst[4:12], seq)
+	// The 12-byte header doubles as the GCM Nonce and AAD.
+	out := s.txAEAD.Seal(dst[:aeadHeaderSize], dst[:aeadHeaderSize], plaintext, dst[:aeadHeaderSize])
+	return out, nil
+}
+
+func (s *aeadSession) decrypt(dst, pkt []byte) ([]byte, error) {
+	if s.closed.Load() {
+		return nil, errSessionClosed
+	}
+	if len(pkt) < aeadHeaderSize+aeadTagSize+1 {
+		return nil, errBadPacket
+	}
+	counter := binary.BigEndian.Uint64(pkt[4:12])
+	if !s.replay.check(counter) {
+		return nil, errReplayPacket
+	}
+	plain, err := s.rxAEAD.Open(dst[:0], pkt[:aeadHeaderSize], pkt[aeadHeaderSize:], pkt[:aeadHeaderSize])
+	if err != nil {
+		return nil, err
+	}
+	if !s.replay.accept(counter) {
+		return nil, errReplayPacket
+	}
+	s.lastRxNS.Store(time.Now().UnixNano())
+	return plain, nil
+}
+
+// Handshake chunk framing and bounded reassembly.
+
+type hsChunkKey struct {
+	addr    string
+	hsID    uint64
+	msgType uint8
+}
+
+type hsReassembly struct {
+	chunks    [][]byte
+	received  int
+	totalLen  int
+	createdAt time.Time
+}
+
+type hsReassembler struct {
+	mu      sync.Mutex
+	pending map[hsChunkKey]*hsReassembly
+}
+
+func newHSReassembler() *hsReassembler {
+	return &hsReassembler{pending: make(map[hsChunkKey]*hsReassembly)}
+}
+
+func splitHandshakeChunks(hsID uint64, msgType uint8, payload []byte) [][]byte {
+	cnt := (len(payload) + hsMaxChunkPayload - 1) / hsMaxChunkPayload
+	if cnt == 0 {
+		cnt = 1
+	}
+	chunks := make([][]byte, 0, cnt)
+	for idx := range cnt {
+		start := idx * hsMaxChunkPayload
+		end := min(start+hsMaxChunkPayload, len(payload))
+		pkt := make([]byte, hsChunkHeaderSize+(end-start))
+		// pkt[0:4] == 0 marks handshake frame on the wire.
+		pkt[4] = hsMagic0
+		pkt[5] = hsMagic1
+		pkt[6] = msgType
+		pkt[7] = 0
+		binary.BigEndian.PutUint64(pkt[8:16], hsID)
+		binary.BigEndian.PutUint16(pkt[16:18], uint16(idx))
+		binary.BigEndian.PutUint16(pkt[18:20], uint16(cnt))
+		copy(pkt[hsChunkHeaderSize:], payload[start:end])
+		chunks = append(chunks, pkt)
+	}
+	return chunks
+}
+
+func (r *hsReassembler) add(addr string, pkt []byte, now time.Time) (msgType uint8, hsID uint64, full []byte, ok bool) {
+	if len(pkt) < hsChunkHeaderSize+1 {
+		return 0, 0, nil, false
+	}
+	if pkt[4] != hsMagic0 || pkt[5] != hsMagic1 || pkt[7] != 0 {
+		return 0, 0, nil, false
+	}
+	msgType = pkt[6]
+	if msgType != hsMsgInit && msgType != hsMsgResp {
+		return 0, 0, nil, false
+	}
+	hsID = binary.BigEndian.Uint64(pkt[8:16])
+	idx := int(binary.BigEndian.Uint16(pkt[16:18]))
+	cnt := int(binary.BigEndian.Uint16(pkt[18:20]))
+	if cnt == 0 || cnt > hsMaxChunks || idx >= cnt {
+		return 0, 0, nil, false
+	}
+	chunkData := pkt[hsChunkHeaderSize:]
+	if len(chunkData) > hsMaxChunkPayload {
+		return 0, 0, nil, false
+	}
+
+	key := hsChunkKey{addr: addr, hsID: hsID, msgType: msgType}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneLocked(now)
+
+	entry, exists := r.pending[key]
+	if !exists {
+		if len(r.pending) >= hsMaxPending {
+			return 0, 0, nil, false
+		}
+		entry = &hsReassembly{
+			chunks:    make([][]byte, cnt),
+			createdAt: now,
+		}
+		r.pending[key] = entry
+	} else if len(entry.chunks) != cnt {
+		return 0, 0, nil, false
+	}
+
+	if entry.chunks[idx] == nil {
+		cp := make([]byte, len(chunkData))
+		copy(cp, chunkData)
+		entry.chunks[idx] = cp
+		entry.received++
+		entry.totalLen += len(cp)
+	}
+	if entry.received < cnt {
+		return 0, 0, nil, false
+	}
+
+	delete(r.pending, key)
+	full = make([]byte, 0, entry.totalLen)
+	for _, c := range entry.chunks {
+		full = append(full, c...)
+	}
+	return msgType, hsID, full, true
+}
+
+func (r *hsReassembler) prune(now time.Time) {
+	r.mu.Lock()
+	r.pruneLocked(now)
+	r.mu.Unlock()
+}
+
+func (r *hsReassembler) pruneLocked(now time.Time) {
+	cutoff := now.Add(-hsReassembleTTL)
+	for k, v := range r.pending {
+		if v.createdAt.Before(cutoff) {
+			delete(r.pending, k)
+		}
+	}
+}
+
+type initNonceKey struct {
+	nodeID uint8
+	nonce  [16]byte
+}
+
+type initReplayCache struct {
+	mu   sync.Mutex
+	seen map[initNonceKey]time.Time
+}
+
+func newInitReplayCache() *initReplayCache {
+	return &initReplayCache{seen: make(map[initNonceKey]time.Time)}
+}
+
+func (c *initReplayCache) checkAndAdd(nodeID uint8, nonce [16]byte, now time.Time) bool {
+	k := initNonceKey{nodeID: nodeID, nonce: nonce}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if _, exists := c.seen[k]; exists {
+		return false
+	}
+	if len(c.seen) >= initReplayMaxSize {
+		// Evict oldest entry when full.
+		var oldestKey initNonceKey
+		var oldestAt time.Time
+		first := true
+		for ek, at := range c.seen {
+			if first || at.Before(oldestAt) {
+				oldestKey = ek
+				oldestAt = at
+				first = false
+			}
+		}
+		delete(c.seen, oldestKey)
+	}
+	c.seen[k] = now
+	return true
+}
+
+func (c *initReplayCache) prune(now time.Time) {
+	c.mu.Lock()
+	c.pruneLocked(now)
+	c.mu.Unlock()
+}
+
+func (c *initReplayCache) pruneLocked(now time.Time) {
+	cutoff := now.Add(-initReplayTTL)
+	for k, at := range c.seen {
+		if at.Before(cutoff) {
+			delete(c.seen, k)
+		}
+	}
+}
+
+// Hybrid post-quantum handshake (ML-DSA-65 + P-384 ECDH + ML-KEM-1024 + HKDF-SHA384 + AES-256-GCM).
+
+func randomNonZeroSID() (uint32, error) {
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, err
+		}
+		v := binary.BigEndian.Uint32(b[:])
+		if v != 0 {
+			return v, nil
+		}
+	}
+}
+
+func randomHSID() (uint64, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(b[:]), nil
+}
+
+func appendU16Bytes(dst []byte, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
+	return append(dst, b...)
+}
+
+func appendU32Bytes(dst []byte, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
+	return append(dst, b...)
+}
+
+func readU16Bytes(src []byte, off int) ([]byte, int, error) {
+	if off+2 > len(src) {
+		return nil, 0, errBadHandshake
+	}
+	n := int(binary.BigEndian.Uint16(src[off : off+2]))
+	off += 2
+	if off+n > len(src) {
+		return nil, 0, errBadHandshake
+	}
+	return src[off : off+n], off + n, nil
+}
+
+func readU32Bytes(src []byte, off int) ([]byte, int, error) {
+	if off+4 > len(src) {
+		return nil, 0, errBadHandshake
+	}
+	n := int(binary.BigEndian.Uint32(src[off : off+4]))
+	off += 4
+	if n > len(src)-off {
+		return nil, 0, errBadHandshake
+	}
+	return src[off : off+n], off + n, nil
+}
+
+func initSignDigest(initBody []byte) [48]byte {
+	h := sha512.New384()
+	h.Write([]byte(hsInitDomain))
+	h.Write(initBody)
+	var out [48]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func respSignDigest(initBody, respBody []byte) [48]byte {
+	ih := sha512.Sum384(initBody)
+	h := sha512.New384()
+	h.Write([]byte(hsRespDomain))
+	h.Write(ih[:])
+	h.Write(respBody)
+	var out [48]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func deriveSessionKeys(initBody, respBody, ssP384, ssMLKEM []byte) (txI2R, txR2I cipher.AEAD, err error) {
+	th := sha512.New384()
+	th.Write([]byte(hsTranscriptDomain))
+	th.Write(initBody)
+	th.Write(respBody)
+	transcript := th.Sum(nil)
+
+	ikm := make([]byte, 0, len(ssP384)+len(ssMLKEM))
+	ikm = append(ikm, ssP384...)
+	ikm = append(ikm, ssMLKEM...)
+
+	prk, err := hkdf.Extract(sha512.New384, ikm, transcript)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyI2R, err := hkdf.Expand(sha512.New384, prk, "quiver-v2-i2r", 32)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyR2I, err := hkdf.Expand(sha512.New384, prk, "quiver-v2-r2i", 32)
+	if err != nil {
+		return nil, nil, err
+	}
+	bI2R, err := aes.NewCipher(keyI2R)
+	if err != nil {
+		return nil, nil, err
+	}
+	bR2I, err := aes.NewCipher(keyR2I)
+	if err != nil {
+		return nil, nil, err
+	}
+	aI2R, err := cipher.NewGCM(bI2R)
+	if err != nil {
+		return nil, nil, err
+	}
+	aR2I, err := cipher.NewGCM(bR2I)
+	if err != nil {
+		return nil, nil, err
+	}
+	return aI2R, aR2I, nil
+}
+
+type pendingHandshake struct {
+	hsID         uint64
+	targetPeerID uint8
+	initSID      uint32
+	initNonce    [16]byte
+	initBody     []byte
+	p384Priv     *ecdh.PrivateKey
+	mlkemDK      *mlkem.DecapsulationKey1024
+	rawChunks    [][]byte
+	done         chan *aeadSession
+	createdAt    time.Time
+}
+
+func buildHandshakeInit(localID, targetPeerID uint8, leafCert *x509.Certificate, privKey *mldsa.PrivateKey, now time.Time) (*pendingHandshake, error) {
+	hsID, err := randomHSID()
+	if err != nil {
+		return nil, err
+	}
+	initSID, err := randomNonZeroSID()
+	if err != nil {
+		return nil, err
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	p384Priv, err := ecdh.P384().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	mlkemDK, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, err
+	}
+
+	body := make([]byte, 0, 32+97+1568+len(leafCert.Raw))
+	body = append(body, hsVersion, localID, targetPeerID, 0)
+	body = binary.BigEndian.AppendUint32(body, initSID)
+	body = binary.BigEndian.AppendUint64(body, uint64(now.Unix()))
+	body = append(body, nonce[:]...)
+	body = appendU16Bytes(body, p384Priv.PublicKey().Bytes())
+	body = appendU16Bytes(body, mlkemDK.EncapsulationKey().Bytes())
+	body = appendU32Bytes(body, leafCert.Raw)
+
+	digest := initSignDigest(body)
+	sig, err := privKey.Sign(rand.Reader, digest[:], nil)
+	if err != nil {
+		return nil, err
+	}
+	full := appendU32Bytes(append([]byte(nil), body...), sig)
+	chunks := splitHandshakeChunks(hsID, hsMsgInit, full)
+
+	return &pendingHandshake{
+		hsID:         hsID,
+		targetPeerID: targetPeerID,
+		initSID:      initSID,
+		initNonce:    nonce,
+		initBody:     body,
+		p384Priv:     p384Priv,
+		mlkemDK:      mlkemDK,
+		rawChunks:    chunks,
+		done:         make(chan *aeadSession, 1),
+		createdAt:    now,
+	}, nil
+}
+
+func processHandshakeInit(
+	hsID uint64,
+	payload []byte,
+	localID uint8,
+	caPool *x509.CertPool,
+	leafCert *x509.Certificate,
+	privKey *mldsa.PrivateKey,
+	replayCache *initReplayCache,
+	allowPeer func(uint8) bool,
+	now time.Time,
+) (sess *aeadSession, respChunks [][]byte, err error) {
+	if len(payload) < 32 {
+		return nil, nil, errBadHandshake
+	}
+	if payload[0] != hsVersion || payload[3] != 0 {
+		return nil, nil, errBadHandshake
+	}
+	initID := payload[1]
+	expectedRespID := payload[2]
+	if initID == 0 || initID == localID || (expectedRespID != 0 && expectedRespID != localID) {
+		return nil, nil, errBadHandshake
+	}
+	if allowPeer != nil && !allowPeer(initID) {
+		return nil, nil, fmt.Errorf("transport: peer %d not allowed", initID)
+	}
+	initSID := binary.BigEndian.Uint32(payload[4:8])
+	if initSID == 0 {
+		return nil, nil, errBadHandshake
+	}
+	tsSec := int64(binary.BigEndian.Uint64(payload[8:16]))
+	delta := now.Sub(time.Unix(tsSec, 0))
+	if delta < -hsTimestampSkew || delta > hsTimestampSkew {
+		return nil, nil, errClockSkew
+	}
+	var initNonce [16]byte
+	copy(initNonce[:], payload[16:32])
+
+	p384Bytes, off, err := readU16Bytes(payload, 32)
+	if err != nil {
+		return nil, nil, err
+	}
+	ekBytes, off, err := readU16Bytes(payload, off)
+	if err != nil {
+		return nil, nil, err
+	}
+	certDER, off, err := readU32Bytes(payload, off)
+	if err != nil {
+		return nil, nil, err
+	}
+	bodyEnd := off
+	sig, off, err := readU32Bytes(payload, off)
+	if err != nil || off != len(payload) {
+		return nil, nil, errBadHandshake
+	}
+	initBody := payload[:bodyEnd]
+
+	_, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, initID)
+	if err != nil || certNodeID != initID {
+		return nil, nil, fmt.Errorf("transport: init cert verify failed: %w", err)
+	}
+	digest := initSignDigest(initBody)
+	if err := mldsa.Verify(peerPub, digest[:], sig, nil); err != nil {
+		return nil, nil, fmt.Errorf("transport: init signature invalid: %w", err)
+	}
+	if replayCache != nil && !replayCache.checkAndAdd(initID, initNonce, now) {
+		return nil, nil, errInitReplayed
+	}
+
+	peerP384, err := ecdh.P384().NewPublicKey(p384Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("transport: invalid init P-384 key: %w", err)
+	}
+	peerEK, err := mlkem.NewEncapsulationKey1024(ekBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("transport: invalid init ML-KEM-1024 key: %w", err)
+	}
+
+	respSID, err := randomNonZeroSID()
+	if err != nil {
+		return nil, nil, err
+	}
+	var respNonce [16]byte
+	if _, err := rand.Read(respNonce[:]); err != nil {
+		return nil, nil, err
+	}
+	respP384Priv, err := ecdh.P384().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	ssP384, err := respP384Priv.ECDH(peerP384)
+	if err != nil {
+		return nil, nil, err
+	}
+	ssMLKEM, mlkemCT := peerEK.Encapsulate()
+
+	respBody := make([]byte, 0, 44+97+len(mlkemCT)+len(leafCert.Raw))
+	respBody = append(respBody, hsVersion, localID, initID, 0)
+	respBody = binary.BigEndian.AppendUint32(respBody, respSID)
+	respBody = binary.BigEndian.AppendUint32(respBody, initSID)
+	respBody = append(respBody, initNonce[:]...)
+	respBody = append(respBody, respNonce[:]...)
+	respBody = appendU16Bytes(respBody, respP384Priv.PublicKey().Bytes())
+	respBody = appendU16Bytes(respBody, mlkemCT)
+	respBody = appendU32Bytes(respBody, leafCert.Raw)
+
+	respDigest := respSignDigest(initBody, respBody)
+	respSig, err := privKey.Sign(rand.Reader, respDigest[:], nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	respFull := appendU32Bytes(append([]byte(nil), respBody...), respSig)
+
+	aI2R, aR2I, err := deriveSessionKeys(initBody, respBody, ssP384, ssMLKEM)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	sess = &aeadSession{
+		peerID:    initID,
+		rxSID:     respSID,
+		txSID:     initSID,
+		rxAEAD:    aI2R,
+		txAEAD:    aR2I,
+		createdAt: now,
+	}
+	sess.lastRxNS.Store(now.UnixNano())
+	return sess, splitHandshakeChunks(hsID, hsMsgResp, respFull), nil
+}
+
+func processHandshakeResp(
+	pending *pendingHandshake,
+	payload []byte,
+	localID uint8,
+	caPool *x509.CertPool,
+	now time.Time,
+) (*aeadSession, error) {
+	if len(payload) < 44 {
+		return nil, errBadHandshake
+	}
+	if payload[0] != hsVersion || payload[3] != 0 {
+		return nil, errBadHandshake
+	}
+	respID := payload[1]
+	initID := payload[2]
+	if respID != pending.targetPeerID || initID != localID {
+		return nil, errBadHandshake
+	}
+	respSID := binary.BigEndian.Uint32(payload[4:8])
+	echoInitSID := binary.BigEndian.Uint32(payload[8:12])
+	if respSID == 0 || echoInitSID != pending.initSID {
+		return nil, errBadHandshake
+	}
+	if string(payload[12:28]) != string(pending.initNonce[:]) {
+		return nil, errBadHandshake
+	}
+
+	respP384Bytes, off, err := readU16Bytes(payload, 44)
+	if err != nil {
+		return nil, err
+	}
+	ctBytes, off, err := readU16Bytes(payload, off)
+	if err != nil {
+		return nil, err
+	}
+	certDER, off, err := readU32Bytes(payload, off)
+	if err != nil {
+		return nil, err
+	}
+	bodyEnd := off
+	sig, off, err := readU32Bytes(payload, off)
+	if err != nil || off != len(payload) {
+		return nil, errBadHandshake
+	}
+	respBody := payload[:bodyEnd]
+
+	_, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, respID)
+	if err != nil || certNodeID != respID {
+		return nil, fmt.Errorf("transport: resp cert verify failed: %w", err)
+	}
+	respDigest := respSignDigest(pending.initBody, respBody)
+	if err := mldsa.Verify(peerPub, respDigest[:], sig, nil); err != nil {
+		return nil, fmt.Errorf("transport: resp signature invalid: %w", err)
+	}
+
+	peerP384, err := ecdh.P384().NewPublicKey(respP384Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("transport: invalid resp P-384 key: %w", err)
+	}
+	ssP384, err := pending.p384Priv.ECDH(peerP384)
+	if err != nil {
+		return nil, err
+	}
+	ssMLKEM, err := pending.mlkemDK.Decapsulate(ctBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	aI2R, aR2I, err := deriveSessionKeys(pending.initBody, respBody, ssP384, ssMLKEM)
+	if err != nil {
+		return nil, err
+	}
+
+	sess := &aeadSession{
+		peerID:    respID,
+		rxSID:     pending.initSID,
+		txSID:     respSID,
+		rxAEAD:    aR2I,
+		txAEAD:    aI2R,
+		createdAt: now,
+	}
+	sess.lastRxNS.Store(now.UnixNano())
+	return sess, nil
+}

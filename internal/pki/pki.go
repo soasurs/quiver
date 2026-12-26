@@ -1,8 +1,9 @@
-// Package pki manages Ed25519 root CA, node/controller certificates, and mTLS configs.
+// Package pki manages ML-DSA-65 (FIPS 204) root CA, node/controller certificates,
+// and hybrid post-quantum mTLS configs (SecP384r1MLKEM1024).
 package pki
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -22,19 +23,19 @@ import (
 )
 
 const (
-	NodeURIPrefix      = "spiffe://quiver/node/"
-	ControllerURI      = "spiffe://quiver/controller"
-	ControllerDNSName  = "controller.quiver.internal"
-	DataALPN           = "quiver-v1"
-	ControlALPN        = "quiver-ctrl-v1"
-	DefaultCAValidity  = 10 * 365 * 24 * time.Hour
-	DefaultCertValid   = 365 * 24 * time.Hour
+	NodeURIPrefix     = "spiffe://quiver/node/"
+	ControllerURI     = "spiffe://quiver/controller"
+	ControllerDNSName = "controller.quiver.internal"
+	DataALPN          = "quiver-v2"
+	ControlALPN       = "quiver-ctrl-v1"
+	DefaultCAValidity = 10 * 365 * 24 * time.Hour
+	DefaultCertValid  = 365 * 24 * time.Hour
 )
 
 var (
-	ErrInvalidPEM      = errors.New("pki: invalid PEM block")
-	ErrNodeIDNotFound  = errors.New("pki: node ID URI SAN not found")
-	ErrInvalidNodeID   = errors.New("pki: invalid node ID")
+	ErrInvalidPEM     = errors.New("pki: invalid PEM block")
+	ErrNodeIDNotFound = errors.New("pki: node ID URI SAN not found")
+	ErrInvalidNodeID  = errors.New("pki: invalid node ID")
 )
 
 func randomSerial() (*big.Int, error) {
@@ -52,7 +53,7 @@ func NodeURI(nodeID uint8) string {
 	return NodeURIPrefix + strconv.Itoa(int(nodeID))
 }
 
-// GenerateCA creates a self-signed Ed25519 certificate authority.
+// GenerateCA creates a self-signed ML-DSA-65 (FIPS 204) certificate authority.
 func GenerateCA(org string, validFor time.Duration) (certPEM, keyPEM []byte, err error) {
 	if org == "" {
 		org = "Quiver Overlay CA"
@@ -60,7 +61,7 @@ func GenerateCA(org string, validFor time.Duration) (certPEM, keyPEM []byte, err
 	if validFor <= 0 {
 		validFor = DefaultCAValidity
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,14 +80,14 @@ func GenerateCA(org string, validFor time.Duration) (certPEM, keyPEM []byte, err
 		IsCA:                  true,
 		MaxPathLenZero:        true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
 	if err != nil {
 		return nil, nil, err
 	}
 	return encodeCertKeyPEM(der, priv)
 }
 
-func parseCA(caCertPEM, caKeyPEM []byte) (*x509.Certificate, ed25519.PrivateKey, error) {
+func parseCA(caCertPEM, caKeyPEM []byte) (*x509.Certificate, *mldsa.PrivateKey, error) {
 	cb, _ := pem.Decode(caCertPEM)
 	if cb == nil || cb.Type != "CERTIFICATE" {
 		return nil, nil, fmt.Errorf("%w: CA certificate", ErrInvalidPEM)
@@ -103,14 +104,14 @@ func parseCA(caCertPEM, caKeyPEM []byte) (*x509.Certificate, ed25519.PrivateKey,
 	if err != nil {
 		return nil, nil, err
 	}
-	caKey, ok := keyAny.(ed25519.PrivateKey)
+	caKey, ok := keyAny.(*mldsa.PrivateKey)
 	if !ok {
-		return nil, nil, errors.New("pki: CA key must be Ed25519")
+		return nil, nil, errors.New("pki: CA key must be ML-DSA-65")
 	}
 	return caCert, caKey, nil
 }
 
-// IssueNodeCert signs an Ed25519 mTLS certificate binding nodeID into its URI and DNS SANs.
+// IssueNodeCert signs an ML-DSA-65 mTLS certificate binding nodeID into its URI and DNS SANs.
 func IssueNodeCert(caCertPEM, caKeyPEM []byte, nodeID uint8, name string, validFor time.Duration) (certPEM, keyPEM []byte, err error) {
 	if nodeID == 0 || nodeID == 255 {
 		return nil, nil, fmt.Errorf("%w: %d (must be 1..254)", ErrInvalidNodeID, nodeID)
@@ -122,7 +123,7 @@ func IssueNodeCert(caCertPEM, caKeyPEM []byte, nodeID uint8, name string, validF
 	if err != nil {
 		return nil, nil, err
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -154,14 +155,14 @@ func IssueNodeCert(caCertPEM, caKeyPEM []byte, nodeID uint8, name string, validF
 		DNSNames:     dnsNames,
 		URIs:         []*url.URL{uri},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, priv.Public(), caKey)
 	if err != nil {
 		return nil, nil, err
 	}
 	return encodeCertKeyPEM(der, priv)
 }
 
-// IssueControllerCert signs an Ed25519 mTLS certificate for the Quiver controller.
+// IssueControllerCert signs an ML-DSA-65 mTLS certificate for the Quiver controller.
 func IssueControllerCert(caCertPEM, caKeyPEM []byte, dnsNames []string, ipAddrs []netip.Addr, validFor time.Duration) (certPEM, keyPEM []byte, err error) {
 	if validFor <= 0 {
 		validFor = DefaultCertValid
@@ -170,7 +171,7 @@ func IssueControllerCert(caCertPEM, caKeyPEM []byte, dnsNames []string, ipAddrs 
 	if err != nil {
 		return nil, nil, err
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -208,14 +209,14 @@ func IssueControllerCert(caCertPEM, caKeyPEM []byte, dnsNames []string, ipAddrs 
 		IPAddresses:  ips,
 		URIs:         []*url.URL{uri},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, priv.Public(), caKey)
 	if err != nil {
 		return nil, nil, err
 	}
 	return encodeCertKeyPEM(der, priv)
 }
 
-func encodeCertKeyPEM(certDER []byte, priv ed25519.PrivateKey) (certPEM, keyPEM []byte, err error) {
+func encodeCertKeyPEM(certDER []byte, priv *mldsa.PrivateKey) (certPEM, keyPEM []byte, err error) {
 	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return nil, nil, err
@@ -263,7 +264,67 @@ func buildCertPool(caPEM []byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// LoadServerTLSConfig creates a TLS 1.3 mTLS server config verifying client certs against caPEM.
+// LoadIdentity parses a CA pool, leaf certificate, and matching ML-DSA-65 private key
+// for direct use in Quiver's post-quantum AEAD-over-UDP data plane.
+func LoadIdentity(caPEM, certPEM, keyPEM []byte) (*x509.CertPool, *x509.Certificate, *mldsa.PrivateKey, error) {
+	pool, err := buildCertPool(caPEM)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cb, _ := pem.Decode(certPEM)
+	if cb == nil || cb.Type != "CERTIFICATE" {
+		return nil, nil, nil, fmt.Errorf("%w: leaf certificate", ErrInvalidPEM)
+	}
+	cert, err := x509.ParseCertificate(cb.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	kb, _ := pem.Decode(keyPEM)
+	if kb == nil {
+		return nil, nil, nil, fmt.Errorf("%w: leaf private key", ErrInvalidPEM)
+	}
+	keyAny, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	priv, ok := keyAny.(*mldsa.PrivateKey)
+	if !ok {
+		return nil, nil, nil, errors.New("pki: node private key must be ML-DSA-65")
+	}
+	if !priv.PublicKey().Equal(cert.PublicKey) {
+		return nil, nil, nil, errors.New("pki: private key does not match certificate public key")
+	}
+	return pool, cert, priv, nil
+}
+
+// VerifyPeerCert verifies a DER-encoded peer certificate against caPool, extracts its NodeID,
+// optionally checks expectedNodeID (>0), and returns its ML-DSA-65 public key.
+func VerifyPeerCert(caPool *x509.CertPool, certDER []byte, expectedNodeID uint8) (*x509.Certificate, *mldsa.PublicKey, uint8, error) {
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("pki: parse peer cert: %w", err)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots:     caPool,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return nil, nil, 0, fmt.Errorf("pki: verify peer cert: %w", err)
+	}
+	nodeID, err := ExtractNodeID(cert)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if expectedNodeID != 0 && nodeID != expectedNodeID {
+		return nil, nil, 0, fmt.Errorf("pki: peer cert node_id=%d does not match expected %d", nodeID, expectedNodeID)
+	}
+	pub, ok := cert.PublicKey.(*mldsa.PublicKey)
+	if !ok {
+		return nil, nil, 0, errors.New("pki: peer cert public key must be ML-DSA-65")
+	}
+	return cert, pub, nodeID, nil
+}
+
+// LoadServerTLSConfig creates a TLS 1.3 mTLS server config using hybrid PQ key exchange (SecP384r1MLKEM1024).
 func LoadServerTLSConfig(caPEM, certPEM, keyPEM []byte, alpn string) (*tls.Config, error) {
 	pool, err := buildCertPool(caPEM)
 	if err != nil {
@@ -274,15 +335,16 @@ func LoadServerTLSConfig(caPEM, certPEM, keyPEM []byte, alpn string) (*tls.Confi
 		return nil, err
 	}
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		NextProtos:   []string{alpn},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		Certificates:     []tls.Certificate{cert},
+		ClientCAs:        pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		NextProtos:       []string{alpn},
 	}, nil
 }
 
-// LoadClientTLSConfig creates a TLS 1.3 mTLS client config verifying the server cert against caPEM.
+// LoadClientTLSConfig creates a TLS 1.3 mTLS client config using hybrid PQ key exchange (SecP384r1MLKEM1024).
 func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string) (*tls.Config, error) {
 	pool, err := buildCertPool(caPEM)
 	if err != nil {
@@ -293,11 +355,12 @@ func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string)
 		return nil, err
 	}
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-		ServerName:   serverName,
-		NextProtos:   []string{alpn},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		Certificates:     []tls.Certificate{cert},
+		RootCAs:          pool,
+		ServerName:       serverName,
+		NextProtos:       []string{alpn},
 	}, nil
 }
 

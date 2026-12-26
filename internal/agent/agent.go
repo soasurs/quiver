@@ -281,7 +281,7 @@ func (a *Agent) tunReadLoop() {
 			continue
 		}
 		if err := a.pool.SendData(path[0], sendBuf[:fn]); err != nil {
-			if dtl, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+			if dtl, ok := errors.AsType[*transport.DatagramTooLargeError](err); ok {
 				minMTU := 576
 				if dst.Is6() {
 					minMTU = 1280

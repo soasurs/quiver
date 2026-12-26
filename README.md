@@ -1,14 +1,14 @@
 # Quiver
 
-A lightweight, source-routed SDN overlay built in Go (`1.27`) using **QUIC Datagrams (RFC 9221)**, **Ed25519 mTLS**, and a centralized **Path Computation Engine (PCE)**.
+A lightweight, source-routed SDN overlay built in Go (`1.27`) using a **post-quantum AEAD-over-UDP data plane** (`ML-DSA-65` + `P-384 ECDH + ML-KEM-1024` + `AES-256-GCM`), **standard upstream QUIC** for the control plane (`TLS 1.3 mTLS` with `SecP384r1MLKEM1024`), and a centralized **Path Computation Engine (PCE)**.
 
 See [SPEC.md](./SPEC.md) for the full wire format, control-plane protocol, PCE rules, and failure model.
 
 ## Components
 
-- `cmd/quiver-ctrl` — Controller daemon (mTLS QUIC control plane + PCE + HTTP inspection/drain API).
-- `cmd/quiverd` — Data-plane Agent (supports **Edge** mode with Linux TUN + source routing + ICMP PTB, **Relay** mode with zero-TUN in-place forwarding, optional dual-port transparent UDP `control_relay`, built-in TCP/UDP `port_forwards`, and multi-endpoint `controller_addrs` failover).
-- `cmd/quiverctl` — Operator CLI for Ed25519 PKI initialization, certificate issuance, and inspecting/draining controller nodes.
+- `cmd/quiver-ctrl` — Controller daemon (upstream QUIC mTLS control plane with `ML-DSA-65` + `SecP384r1MLKEM1024`, PCE with `standby` & Waypoint/Avoid policies, HTTP inspection/drain API).
+- `cmd/quiverd` — Data-plane Agent (zero-fork PQ AEAD-over-UDP transport, **Edge** mode with Linux TUN + source routing + ICMP PTB, **Relay** mode with zero-TUN in-place forwarding, optional dual-port transparent UDP `control_relay`, built-in TCP/UDP `port_forwards`, and multi-endpoint `controller_addrs` failover).
+- `cmd/quiverctl` — Operator CLI for `ML-DSA-65` (FIPS 204) PKI initialization, certificate issuance, and inspecting/draining controller nodes.
 
 ## Build & Test
 

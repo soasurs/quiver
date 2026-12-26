@@ -1,10 +1,10 @@
-# Quiver Protocol & Control-Plane Specification (`quiver-v1`)
+# Quiver Protocol & Control-Plane Specification (`quiver-v2`)
 
-Quiver is a lightweight, source-routed SDN overlay powered by QUIC Datagrams (RFC 9221), Ed25519 mutual TLS, and a centralized Path Computation Engine (PCE).
+Quiver is a lightweight, source-routed SDN overlay powered by a **post-quantum AEAD-over-UDP data plane** (`ML-DSA-65` + `P-384 ECDH + ML-KEM-1024` + `HKDF-SHA384` + `AES-256-GCM`), **standard upstream QUIC** (`TLS 1.3 mTLS` with `SecP384r1MLKEM1024`) for the control plane, and a centralized Path Computation Engine (PCE).
 
 ## 1. Data-Plane Wire Format
 
-All data-plane frames traverse QUIC **unreliable `DATAGRAM` frames** (ALPN `quiver-v1`) to avoid TCP-over-TCP retransmission storms and head-of-line blocking.
+All data-plane frames traverse **unreliable, encrypted UDP datagrams** (`28B` overhead: `[4B SessionID][8B Counter][Ciphertext][16B GCM Tag]`, no ACK, no outer congestion control, zero fork). Each packet carries a Quiver frame inside the AEAD plaintext:
 
 ### 1.1 Frame Types
 
@@ -51,20 +51,28 @@ All data-plane frames traverse QUIC **unreliable `DATAGRAM` frames** (ALPN `quiv
 
 Probes share the exact same QUIC Datagram path as `DATA` frames so measured RTT/loss reflects real forwarding queues.
 
-### 1.4 MTU & Packet Too Big
+### 1.4 MTU, Replay Protection & Packet Too Big
 
-- Recommended TUN MTU: `1300` bytes (leaves ~70+ bytes headroom for QUIC short header, AEAD tag, Datagram framing, and the 8-byte Quiver header).
-- If `SendDatagram` returns `*quic.DatagramTooLargeError`, the ingress Edge computes `effectiveMTU = max(maxPayload - 8, 576/1280)` and injects a valid ICMPv4 Type 3 Code 4 or ICMPv6 Type 2 `Packet Too Big` back into the local TUN interface.
+- Recommended TUN MTU: `1300` bytes. `MaxPlaintextSize` is `1380` bytes (`1380B + 28B AEAD + 28B IP/UDP = 1436B <= 1452B` WAN/PPPoE MTU).
+- **Anti-Replay:** Each direction maintains a 2048-bit sliding replay window committed strictly after `AES-256-GCM` authentication succeeds.
+- If `SendData` returns `*transport.DatagramTooLargeError`, the ingress Edge computes `effectiveMTU = max(maxPayload - 8, 576/1280)` and injects a valid ICMPv4 Type 3 Code 4 or ICMPv6 Type 2 `Packet Too Big` back into the local TUN interface.
+
+### 1.5 Post-Quantum Session Handshake & Rekeying
+
+- **Hybrid Key Exchange:** `P-384 ECDH` + `ML-KEM-1024` (FIPS 203), mutually authenticated with `ML-DSA-65` (FIPS 204) X.509 certificates.
+- **Chunked MTU-Safe Framing:** Handshake packets (`SessionID == 0`, magic `0x51 0x02`) are split into `<= 1100B` UDP chunks with bounded reassembly (`64` pending handshakes, `5s` TTL) to avoid IP fragmentation.
+- **Key Derivation:** `HKDF-SHA384(ikm = ssP384 || ssMLKEM, salt = SHA-384(transcript))` derives independent directional `AES-256-GCM` keys (`quiver-v2-i2r`, `quiver-v2-r2i`).
+- **Seamless Rekey & Roaming:** Initiators re-handshake proactively every `50 min` (or after `2^31` packets) keeping previous keys active for a `60s` grace period; `Init` checks a `±120s` clock-skew window and nonce replay cache. Authenticated RX packets update peer endpoint addresses dynamically for NAT roaming.
 
 ---
 
 ## 2. Identity, Addressing & mTLS
 
 - **NodeID:** `uint8` in `1..254` (e.g., `edge-a1=1`, `edge-a2=2`, `edge-a3=3`, `edge-b1=11`, `edge-b2=12`, `relay-1=101`, `relay-2=102`).
-- **PKI:** Ed25519 Root CA managed by `quiverctl pki`.
+- **PKI:** `ML-DSA-65` (FIPS 204) Root CA managed by `quiverctl pki`.
   - Node certificate: `DNSNames: ["node-<id>.quiver.internal", "<name>"]`, `URIs: ["spiffe://quiver/node/<id>"]`.
   - Controller certificate: `DNSNames: ["controller.quiver.internal", ...]`, `URIs: ["spiffe://quiver/controller"]`.
-- **TLS:** TLS 1.3 mutual authentication required on both data-plane (`quiver-v1`) and control-plane (`quiver-ctrl-v1`) listeners. Peers extract `NodeID` strictly from the verified certificate URI SAN.
+- **TLS (Control Plane):** Standard upstream `quic-go` running TLS 1.3 mutual authentication (`quiver-ctrl-v1`) with `CurvePreferences: [SecP384r1MLKEM1024]`. Peers extract `NodeID` strictly from the verified certificate URI SAN.
 
 ---
 
