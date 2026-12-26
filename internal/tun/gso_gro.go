@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"net/netip"
 )
 
@@ -434,12 +435,17 @@ type groFlow struct {
 }
 
 type tcpGROCoalescer struct {
-	flows [16]groFlow
+	activeMask uint16
+	flows      [16]groFlow
 }
 
 func (c *tcpGROCoalescer) findFlow(key tcpFlowKey) int {
-	for i := range c.flows {
-		if c.flows[i].active && c.flows[i].meta.key == key {
+	if c.activeMask == 0 {
+		return -1
+	}
+	for mask := c.activeMask; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros16(mask)
+		if c.flows[i].meta.key == key {
 			return i
 		}
 	}
@@ -447,10 +453,8 @@ func (c *tcpGROCoalescer) findFlow(key tcpFlowKey) int {
 }
 
 func (c *tcpGROCoalescer) allocSlot(writeFn func([]byte) error) (int, error) {
-	for i := range c.flows {
-		if !c.flows[i].active {
-			return i, nil
-		}
+	if c.activeMask != 0xFFFF {
+		return bits.TrailingZeros16(^c.activeMask), nil
 	}
 	if err := c.flushSlot(0, writeFn); err != nil {
 		return -1, err
@@ -464,6 +468,7 @@ func (c *tcpGROCoalescer) flushSlot(idx int, writeFn func([]byte) error) error {
 		return nil
 	}
 	f.active = false
+	c.activeMask &^= 1 << uint(idx)
 
 	if f.segCount == 1 {
 		// Uncoalesced packet: zero the 10-byte virtio_net_hdr in place before offset.
@@ -512,6 +517,13 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 			continue
 		}
 		ip := bufs[i][offset : offset+sz]
+		isTCP := (sz >= 40 && ip[0]>>4 == 4 && ip[9] == 6) || (sz >= 60 && ip[0]>>4 == 6 && ip[6] == 6)
+		if !isTCP {
+			start := offset - VirtioNetHdrSize
+			clear(bufs[i][start:offset])
+			recordErr(writeFn(bufs[i][start : offset+sz]))
+			continue
+		}
 		m, ok := parseCoalesceableTCP(ip)
 		if !ok {
 			if fk, isTCP := parseTCPFlowKeyOnly(ip); isTCP {
@@ -580,6 +592,7 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 		}
 		f := &c.flows[newSlot]
 		f.active = true
+		c.activeMask |= 1 << uint(newSlot)
 		f.meta = m
 		f.gsoSize = m.payLen
 		f.nextSeq = m.seq + uint32(m.payLen)
@@ -591,10 +604,9 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 		f.firstSize = sz
 	}
 
-	for i := range c.flows {
-		if c.flows[i].active {
-			recordErr(c.flushSlot(i, writeFn))
-		}
+	for mask := c.activeMask; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros16(mask)
+		recordErr(c.flushSlot(i, writeFn))
 	}
 	return firstErr
 }

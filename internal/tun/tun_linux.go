@@ -3,12 +3,15 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +28,7 @@ type linuxTUN struct {
 	name    string
 	mtu     int
 	file    *os.File
+	rawConn syscall.RawConn
 	vnetHdr bool
 
 	readMu   sync.Mutex
@@ -92,10 +96,17 @@ func Open(name string, mtu int) (Device, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("tun: SetNonblock: %w", err)
 	}
+	file := os.NewFile(uintptr(fd), tunDevice)
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("tun: SyscallConn: %w", err)
+	}
 	return &linuxTUN{
 		name:    actualName,
 		mtu:     mtu,
-		file:    os.NewFile(uintptr(fd), tunDevice),
+		file:    file,
+		rawConn: rawConn,
 		vnetHdr: vnetHdr,
 	}, nil
 }
@@ -156,55 +167,126 @@ func (t *linuxTUN) drainPending(bufs [][]byte, sizes []int, offset int) int {
 }
 
 func (t *linuxTUN) ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error) {
+	maxOut := min(len(bufs), len(sizes))
+	if maxOut == 0 {
+		return 0, nil
+	}
+
 	if !t.vnetHdr {
-		if len(bufs) == 0 || len(sizes) == 0 {
-			return 0, nil
+		var total int
+		var callErr error
+		readErr := t.rawConn.Read(func(fd uintptr) bool {
+			for total < maxOut {
+				rn, err := unix.Read(int(fd), bufs[total][offset:])
+				if err == unix.EINTR {
+					continue
+				}
+				if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+					return total > 0
+				}
+				if err != nil {
+					if total == 0 {
+						callErr = err
+					}
+					return true
+				}
+				if rn == 0 {
+					if total == 0 {
+						callErr = io.EOF
+					}
+					return true
+				}
+				sizes[total] = rn
+				total++
+			}
+			return true
+		})
+		if readErr != nil {
+			return total, readErr
 		}
-		n, err := t.file.Read(bufs[0][offset:])
-		if err != nil {
-			return 0, err
+		if callErr != nil {
+			return total, callErr
 		}
-		sizes[0] = n
-		return 1, nil
+		return total, nil
 	}
 
 	t.readMu.Lock()
 	defer t.readMu.Unlock()
 
-	if n := t.drainPending(bufs, sizes, offset); n > 0 {
+	if n := t.drainPending(bufs[:maxOut], sizes[:maxOut], offset); n > 0 {
 		return n, nil
 	}
 
-	rn, err := t.file.Read(t.readBuf[:])
-	if err != nil {
-		return 0, err
-	}
-	n, err := SplitGSO(t.readBuf[:rn], bufs, sizes, offset)
-	if err == nil {
-		return n, nil
-	}
-	if err != errBatchSmall {
-		return 0, err
-	}
-	// Overflow safety: if a tiny-MSS 64KB super-packet exceeds len(bufs), split into internal scratch queue.
-	const maxOverflow = 128
-	if len(t.pendBufs) < maxOverflow {
-		t.pendBufs = make([][]byte, maxOverflow)
-		for i := range t.pendBufs {
-			t.pendBufs[i] = make([]byte, max(t.mtu, 1500)+64)
+	var total int
+	var callErr error
+	readErr := t.rawConn.Read(func(fd uintptr) bool {
+		for total < maxOut {
+			rn, err := unix.Read(int(fd), t.readBuf[:])
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return total > 0
+			}
+			if err != nil {
+				if total == 0 {
+					callErr = err
+				}
+				return true
+			}
+			if rn == 0 {
+				if total == 0 {
+					callErr = io.EOF
+				}
+				return true
+			}
+			n, splitErr := SplitGSO(t.readBuf[:rn], bufs[total:maxOut], sizes[total:maxOut], offset)
+			if splitErr == nil {
+				total += n
+				if n > 1 || total >= maxOut {
+					return true
+				}
+				continue
+			}
+			if errors.Is(splitErr, errBatchSmall) {
+				// Overflow safety: if a tiny-MSS 64KB super-packet exceeds remaining capacity, split into internal scratch queue.
+				const maxOverflow = 128
+				if len(t.pendBufs) < maxOverflow {
+					t.pendBufs = make([][]byte, maxOverflow)
+					for i := range t.pendBufs {
+						t.pendBufs[i] = make([]byte, max(t.mtu, 1500)+64)
+					}
+					t.pendSz = make([]int, maxOverflow)
+				}
+				overflowN, overflowErr := SplitGSO(t.readBuf[:rn], t.pendBufs, t.pendSz, 0)
+				if overflowErr != nil {
+					if total == 0 {
+						callErr = overflowErr
+					}
+					return true
+				}
+				t.pending = t.pending[:0]
+				for i := range overflowN {
+					t.pending = append(t.pending, t.pendBufs[i][:t.pendSz[i]])
+				}
+				t.pendIdx = 0
+				total += t.drainPending(bufs[total:maxOut], sizes[total:maxOut], offset)
+				return true
+			}
+			if total == 0 {
+				callErr = splitErr
+			}
+			return true
 		}
-		t.pendSz = make([]int, maxOverflow)
+		return true
+	})
+	if readErr != nil {
+		return total, readErr
 	}
-	total, err := SplitGSO(t.readBuf[:rn], t.pendBufs, t.pendSz, 0)
-	if err != nil {
-		return 0, err
+	if callErr != nil {
+		return total, callErr
 	}
-	t.pending = t.pending[:0]
-	for i := range total {
-		t.pending = append(t.pending, t.pendBufs[i][:t.pendSz[i]])
-	}
-	t.pendIdx = 0
-	return t.drainPending(bufs, sizes, offset), nil
+	return total, nil
 }
 
 func (t *linuxTUN) WriteBatch(bufs [][]byte, sizes []int, offset int) error {

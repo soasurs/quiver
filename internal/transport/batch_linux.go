@@ -20,9 +20,14 @@ type mmsghdr struct {
 }
 
 type rxBatchState struct {
-	msgs  [MaxBatchSize]mmsghdr
-	iovs  [MaxBatchSize]unix.Iovec
-	addrs [MaxBatchSize][28]byte
+	msgs        [MaxBatchSize]mmsghdr
+	iovs        [MaxBatchSize]unix.Iovec
+	addrs       [MaxBatchSize][28]byte
+	inited      bool
+	lastCount   int
+	lastN       int
+	firstBufPtr *byte
+	firstBufLen int
 }
 
 type txBatchState struct {
@@ -110,19 +115,34 @@ func (b *udpBatchConn) ReadBatch(rx *rxBatchState, bufs [][]byte, sizes []int, a
 	if count == 0 {
 		return 0, nil
 	}
-	for i := range count {
-		rx.iovs[i] = unix.Iovec{
-			Base: &bufs[i][0],
-			Len:  uint64(len(bufs[i])),
+	firstPtr := &bufs[0][0]
+	firstLen := len(bufs[0])
+	if !rx.inited || rx.lastCount != count || rx.firstBufPtr != firstPtr || rx.firstBufLen != firstLen {
+		for i := range count {
+			rx.iovs[i] = unix.Iovec{
+				Base: &bufs[i][0],
+				Len:  uint64(len(bufs[i])),
+			}
+			rx.msgs[i] = mmsghdr{
+				Hdr: unix.Msghdr{
+					Name:    &rx.addrs[i][0],
+					Namelen: uint32(len(rx.addrs[i])),
+					Iov:     &rx.iovs[i],
+					Iovlen:  1,
+				},
+			}
 		}
-		rx.msgs[i] = mmsghdr{
-			Hdr: unix.Msghdr{
-				Name:    &rx.addrs[i][0],
-				Namelen: uint32(len(rx.addrs[i])),
-				Iov:     &rx.iovs[i],
-				Iovlen:  1,
-			},
+		rx.inited = true
+		rx.lastCount = count
+		rx.firstBufPtr = firstPtr
+		rx.firstBufLen = firstLen
+		rx.lastN = 0
+	} else {
+		for i := range rx.lastN {
+			rx.msgs[i].Hdr.Namelen = uint32(len(rx.addrs[i]))
+			rx.msgs[i].Len = 0
 		}
+		rx.lastN = 0
 	}
 
 	var n int
@@ -158,6 +178,7 @@ func (b *udpBatchConn) ReadBatch(rx *rxBatchState, bufs [][]byte, sizes []int, a
 	if callErr != nil {
 		return 0, callErr
 	}
+	rx.lastN = n
 	for i := range n {
 		sizes[i] = int(rx.msgs[i].Len)
 		addrs[i] = decodeSockaddr(&rx.addrs[i], rx.msgs[i].Hdr.Namelen)
@@ -169,6 +190,10 @@ func (b *udpBatchConn) WriteBatch(tx *txBatchState, pkts [][]byte, addrs []netip
 	count := min(len(pkts), len(addrs), MaxBatchSize)
 	if count == 0 {
 		return nil
+	}
+	if count == 1 {
+		_, err := b.conn.WriteToUDPAddrPort(pkts[0], addrs[0])
+		return err
 	}
 	for i := range count {
 		pkt := pkts[i]
