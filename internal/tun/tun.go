@@ -17,6 +17,17 @@ type Device interface {
 	Close() error
 }
 
+// BatchDevice is optionally implemented by OS TUN devices supporting batched I/O
+// and GSO/GRO offload (IFF_VNET_HDR on Linux).
+// Callers must reserve at least VirtioNetHdrSize (10 bytes) of headroom before offset
+// in every buffer passed to WriteBatch so uncoalesced writes stay zero-copy.
+type BatchDevice interface {
+	Device
+	BatchSize() int
+	ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error)
+	WriteBatch(bufs [][]byte, sizes []int, offset int) error
+}
+
 // ChannelDevice is an in-memory Device used for cross-platform multi-node integration tests.
 type ChannelDevice struct {
 	name   string

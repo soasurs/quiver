@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/soasurs/quiver/internal/pki"
+	"github.com/soasurs/quiver/internal/wire"
 )
 
 const (
@@ -28,6 +29,13 @@ const (
 
 	aeadHeaderSize = 12 // 4B SessionID + 8B Counter (also used as GCM Nonce & AAD)
 	aeadTagSize    = 16
+
+	// DataHeadroom is the reserved prefix before an IP packet for in-place
+	// AEAD header (12B) + Quiver source-routing header (8B) framing.
+	DataHeadroom  = aeadHeaderSize + wire.HeaderSize
+	AEADTagSize   = aeadTagSize
+	MaxBatchSize  = 64
+	PacketBufSize = 2048
 
 	defaultRekeyInterval      = 50 * time.Minute
 	defaultRekeyGrace         = 30 * time.Second
@@ -209,6 +217,55 @@ func (s *aeadSession) decrypt(dst, pkt []byte) ([]byte, error) {
 		return nil, errReplayPacket
 	}
 	plain, err := s.rxAEAD.Open(dst[:0], pkt[:aeadHeaderSize], pkt[aeadHeaderSize:], pkt[:aeadHeaderSize])
+	if err != nil {
+		return nil, err
+	}
+	if !s.replay.accept(counter) {
+		return nil, errReplayPacket
+	}
+	s.lastRxNS.Store(time.Now().UnixNano())
+	return plain, nil
+}
+
+// encryptInPlace seals the plaintext frame already residing at buf[aeadHeaderSize : aeadHeaderSize+plainLen]
+// without copying payload bytes. cap(buf) must be at least aeadHeaderSize + plainLen + aeadTagSize.
+func (s *aeadSession) encryptInPlace(buf []byte, plainLen int) ([]byte, error) {
+	if s.closed.Load() {
+		return nil, errSessionClosed
+	}
+	if plainLen > MaxPlaintextSize {
+		return nil, &DatagramTooLargeError{MaxDatagramPayloadSize: MaxPlaintextSize}
+	}
+	need := aeadHeaderSize + plainLen + aeadTagSize
+	if cap(buf) < need {
+		return nil, errBadPacket
+	}
+	seq := s.txCounter.Add(1)
+	if seq >= maxPacketsPerKey {
+		return nil, errKeyExhausted
+	}
+	buf = buf[:need]
+	binary.BigEndian.PutUint32(buf[0:4], s.txSID)
+	binary.BigEndian.PutUint64(buf[4:12], seq)
+	// The 12-byte header doubles as the GCM Nonce and AAD; dst and plaintext overlap exactly.
+	s.txAEAD.Seal(buf[aeadHeaderSize:aeadHeaderSize], buf[:aeadHeaderSize], buf[aeadHeaderSize:aeadHeaderSize+plainLen], buf[:aeadHeaderSize])
+	return buf, nil
+}
+
+// decryptInPlace authenticates and decrypts pkt in place, returning the plaintext slice
+// aliasing pkt[aeadHeaderSize : len(pkt)-aeadTagSize].
+func (s *aeadSession) decryptInPlace(pkt []byte) ([]byte, error) {
+	if s.closed.Load() {
+		return nil, errSessionClosed
+	}
+	if len(pkt) < aeadHeaderSize+aeadTagSize+1 {
+		return nil, errBadPacket
+	}
+	counter := binary.BigEndian.Uint64(pkt[4:12])
+	if !s.replay.check(counter) {
+		return nil, errReplayPacket
+	}
+	plain, err := s.rxAEAD.Open(pkt[aeadHeaderSize:aeadHeaderSize], pkt[:aeadHeaderSize], pkt[aeadHeaderSize:], pkt[:aeadHeaderSize])
 	if err != nil {
 		return nil, err
 	}

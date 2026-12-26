@@ -8,57 +8,238 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	tunDevice = "/dev/net/tun"
-	ifReqSize = 40
+	tunDevice      = "/dev/net/tun"
+	ifReqSize      = 40
+	tunBatchSize   = 64
+	rawReadBufSize = VirtioNetHdrSize + maxGROPacketSize + 64
 )
 
 type linuxTUN struct {
-	name string
-	mtu  int
-	file *os.File
+	name    string
+	mtu     int
+	file    *os.File
+	vnetHdr bool
+
+	readMu   sync.Mutex
+	readBuf  [rawReadBufSize]byte
+	pending  [][]byte
+	pendIdx  int
+	pendBufs [][]byte
+	pendSz   []int
+
+	writeMu sync.Mutex
+	gro     tcpGROCoalescer
+	wrBuf   [VirtioNetHdrSize + maxGROPacketSize]byte
 }
 
-// Open opens or creates a Linux Layer-3 TUN device (IFF_TUN | IFF_NO_PI).
-func Open(name string, mtu int) (Device, error) {
-	if mtu <= 0 {
-		mtu = 1300
-	}
+func openTUNWithFlags(name string, flags uint16) (int, string, error) {
 	fd, err := unix.Open(tunDevice, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("tun: open %s: %w", tunDevice, err)
+		return -1, "", fmt.Errorf("tun: open %s: %w", tunDevice, err)
 	}
 	var ifr [ifReqSize]byte
 	copy(ifr[:unix.IFNAMSIZ], name)
-	flags := uint16(unix.IFF_TUN | unix.IFF_NO_PI)
 	*(*uint16)(unsafe.Pointer(&ifr[unix.IFNAMSIZ])) = flags
 
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETIFF), uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("tun: TUNSETIFF %q: %w", name, errno)
+		return -1, "", errno
 	}
+	return fd, unix.ByteSliceToString(ifr[:unix.IFNAMSIZ]), nil
+}
+
+// Open opens or creates a Linux Layer-3 TUN device, enabling IFF_VNET_HDR GSO/GRO when supported.
+func Open(name string, mtu int) (Device, error) {
+	if mtu <= 0 {
+		mtu = 1300
+	}
+
+	vnetHdr := false
+	fd, actualName, err := openTUNWithFlags(name, uint16(unix.IFF_TUN|unix.IFF_NO_PI|unix.IFF_VNET_HDR))
+	if err == nil {
+		hdrSz := int32(VirtioNetHdrSize)
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETVNETHDRSZ), uintptr(unsafe.Pointer(&hdrSz))); errno == 0 {
+			offloads := uintptr(unix.TUN_F_CSUM | unix.TUN_F_TSO4 | unix.TUN_F_TSO6 | unix.TUN_F_USO4 | unix.TUN_F_USO6)
+			if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOFFLOAD), offloads); errno != 0 {
+				// Retry without UDP GSO/USO on older kernels.
+				offloads = uintptr(unix.TUN_F_CSUM | unix.TUN_F_TSO4 | unix.TUN_F_TSO6)
+				if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOFFLOAD), offloads); errno == 0 {
+					vnetHdr = true
+				}
+			} else {
+				vnetHdr = true
+			}
+		}
+		if !vnetHdr {
+			_ = unix.Close(fd)
+		}
+	}
+	if !vnetHdr {
+		fd, actualName, err = openTUNWithFlags(name, uint16(unix.IFF_TUN|unix.IFF_NO_PI))
+		if err != nil {
+			return nil, fmt.Errorf("tun: TUNSETIFF %q: %w", name, err)
+		}
+	}
+
 	if err := unix.SetNonblock(fd, true); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("tun: SetNonblock: %w", err)
 	}
-	actualName := unix.ByteSliceToString(ifr[:unix.IFNAMSIZ])
 	return &linuxTUN{
-		name: actualName,
-		mtu:  mtu,
-		file: os.NewFile(uintptr(fd), tunDevice),
+		name:    actualName,
+		mtu:     mtu,
+		file:    os.NewFile(uintptr(fd), tunDevice),
+		vnetHdr: vnetHdr,
 	}, nil
 }
 
-func (t *linuxTUN) Name() string             { return t.name }
-func (t *linuxTUN) MTU() int                 { return t.mtu }
-func (t *linuxTUN) Read(p []byte) (int, error)  { return t.file.Read(p) }
-func (t *linuxTUN) Write(p []byte) (int, error) { return t.file.Write(p) }
-func (t *linuxTUN) Close() error             { return t.file.Close() }
+func (t *linuxTUN) Name() string   { return t.name }
+func (t *linuxTUN) MTU() int       { return t.mtu }
+func (t *linuxTUN) VNetHdr() bool  { return t.vnetHdr }
+func (t *linuxTUN) BatchSize() int { return tunBatchSize }
+func (t *linuxTUN) Close() error   { return t.file.Close() }
+
+func (t *linuxTUN) Read(p []byte) (int, error) {
+	if !t.vnetHdr {
+		return t.file.Read(p)
+	}
+	var sz [1]int
+	bufs := [][]byte{p}
+	n, err := t.ReadBatch(bufs, sz[:], 0)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	return sz[0], nil
+}
+
+func (t *linuxTUN) Write(p []byte) (int, error) {
+	if !t.vnetHdr {
+		return t.file.Write(p)
+	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if VirtioNetHdrSize+len(p) > len(t.wrBuf) {
+		return 0, errBadGSO
+	}
+	clear(t.wrBuf[:VirtioNetHdrSize])
+	copy(t.wrBuf[VirtioNetHdrSize:], p)
+	_, err := t.file.Write(t.wrBuf[:VirtioNetHdrSize+len(p)])
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (t *linuxTUN) drainPending(bufs [][]byte, sizes []int, offset int) int {
+	n := 0
+	for t.pendIdx < len(t.pending) && n < len(bufs) && n < len(sizes) {
+		pkt := t.pending[t.pendIdx]
+		if offset+len(pkt) <= len(bufs[n]) {
+			copy(bufs[n][offset:], pkt)
+			sizes[n] = len(pkt)
+			n++
+		}
+		t.pendIdx++
+	}
+	if t.pendIdx >= len(t.pending) {
+		t.pending = t.pending[:0]
+		t.pendIdx = 0
+	}
+	return n
+}
+
+func (t *linuxTUN) ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if !t.vnetHdr {
+		if len(bufs) == 0 || len(sizes) == 0 {
+			return 0, nil
+		}
+		n, err := t.file.Read(bufs[0][offset:])
+		if err != nil {
+			return 0, err
+		}
+		sizes[0] = n
+		return 1, nil
+	}
+
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+
+	if n := t.drainPending(bufs, sizes, offset); n > 0 {
+		return n, nil
+	}
+
+	rn, err := t.file.Read(t.readBuf[:])
+	if err != nil {
+		return 0, err
+	}
+	n, err := SplitGSO(t.readBuf[:rn], bufs, sizes, offset)
+	if err == nil {
+		return n, nil
+	}
+	if err != errBatchSmall {
+		return 0, err
+	}
+	// Overflow safety: if a tiny-MSS 64KB super-packet exceeds len(bufs), split into internal scratch queue.
+	const maxOverflow = 128
+	if len(t.pendBufs) < maxOverflow {
+		t.pendBufs = make([][]byte, maxOverflow)
+		for i := range t.pendBufs {
+			t.pendBufs[i] = make([]byte, max(t.mtu, 1500)+64)
+		}
+		t.pendSz = make([]int, maxOverflow)
+	}
+	total, err := SplitGSO(t.readBuf[:rn], t.pendBufs, t.pendSz, 0)
+	if err != nil {
+		return 0, err
+	}
+	t.pending = t.pending[:0]
+	for i := range total {
+		t.pending = append(t.pending, t.pendBufs[i][:t.pendSz[i]])
+	}
+	t.pendIdx = 0
+	return t.drainPending(bufs, sizes, offset), nil
+}
+
+func (t *linuxTUN) WriteBatch(bufs [][]byte, sizes []int, offset int) error {
+	if !t.vnetHdr {
+		var firstErr error
+		for i := range sizes {
+			if _, err := t.file.Write(bufs[i][offset : offset+sizes[i]]); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+
+	if offset >= VirtioNetHdrSize {
+		return t.gro.coalesceBatch(bufs, sizes, offset, func(pkt []byte) error {
+			_, err := t.file.Write(pkt)
+			return err
+		})
+	}
+	var firstErr error
+	for i := range sizes {
+		sz := sizes[i]
+		if VirtioNetHdrSize+sz > len(t.wrBuf) {
+			continue
+		}
+		clear(t.wrBuf[:VirtioNetHdrSize])
+		copy(t.wrBuf[VirtioNetHdrSize:], bufs[i][offset:offset+sz])
+		if _, err := t.file.Write(t.wrBuf[:VirtioNetHdrSize+sz]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
 
 func findIPBin() string {
 	for _, candidate := range []string{"/sbin/ip", "/usr/sbin/ip", "ip"} {

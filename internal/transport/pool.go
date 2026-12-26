@@ -2,6 +2,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/mldsa"
 	"crypto/x509"
@@ -50,18 +51,20 @@ type Config struct {
 	IdleTimeout   time.Duration
 	Logger        *slog.Logger
 	OnData        func(fromPeer uint8, frame []byte)
+	OnDataBatch   func(bufs [][]byte, plainLens []int, fromPeers []uint8, fwdOut *[]TxItem)
 	OnLinkChange  func(peerID uint8, up bool)
 }
 
 // PeerPool multiplexes authenticated AES-256-GCM peer sessions over a single UDP socket,
 // using ML-DSA-65 + P-384 + ML-KEM-1024 hybrid post-quantum handshakes.
 type PeerPool struct {
-	cfg      Config
-	logger   *slog.Logger
-	udpConn  *net.UDPConn
-	caPool   *x509.CertPool
-	leafCert *x509.Certificate
-	privKey  *mldsa.PrivateKey
+	cfg       Config
+	logger    *slog.Logger
+	udpConn   *net.UDPConn
+	batchConn *udpBatchConn
+	caPool    *x509.CertPool
+	leafCert  *x509.Certificate
+	privKey   *mldsa.PrivateKey
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -75,6 +78,7 @@ type PeerPool struct {
 
 	fastPeers    [256]atomic.Pointer[aeadSession]
 	fastTrackers [256]atomic.Pointer[probeTracker]
+	rxMap        atomic.Pointer[map[uint32]*aeadSession]
 
 	mu              sync.RWMutex
 	sessionsByPeer  map[uint8]*aeadSession
@@ -123,17 +127,23 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("transport: listen UDP %s: %w", cfg.ListenAddr, err)
 	}
+	batchConn, err := newUDPBatchConn(udpConn)
+	if err != nil {
+		_ = udpConn.Close()
+		return nil, fmt.Errorf("transport: init UDP batch conn: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &PeerPool{
-		cfg:            cfg,
-		logger:         logger,
-		udpConn:        udpConn,
-		caPool:         caPool,
-		leafCert:       leafCert,
-		privKey:        privKey,
-		ctx:            ctx,
-		cancel:         cancel,
+		cfg:             cfg,
+		logger:          logger,
+		udpConn:         udpConn,
+		batchConn:       batchConn,
+		caPool:          caPool,
+		leafCert:        leafCert,
+		privKey:         privKey,
+		ctx:             ctx,
+		cancel:          cancel,
 		reassembler:     newHSReassembler(),
 		replayCache:     newInitReplayCache(),
 		recentResps:     newRecentRespCache(),
@@ -147,6 +157,8 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		dialers:         make(map[uint8]context.CancelFunc),
 		pendingOut:      make(map[uint64]*pendingHandshake),
 	}
+	emptyRX := make(map[uint32]*aeadSession)
+	p.rxMap.Store(&emptyRX)
 	p.txBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, udpBufPoolSize)
@@ -193,12 +205,77 @@ func (p *PeerPool) Close() error {
 		p.fastTrackers[id].Store(nil)
 	}
 	clear(p.sessionsByRX)
+	p.publishRXMapLocked()
 	clear(p.pendingOut)
 	p.mu.Unlock()
 
 	_ = p.udpConn.Close()
 	p.wg.Wait()
 	return nil
+}
+
+func (p *PeerPool) publishRXMapLocked() {
+	cp := maps.Clone(p.sessionsByRX)
+	p.rxMap.Store(&cp)
+}
+
+// BatchSender is a caller-owned, lock-free sender that encrypts frames in place
+// and flushes them via batched UDP syscalls (sendmmsg on Linux).
+type BatchSender struct {
+	pool    *PeerPool
+	txState txBatchState
+	pkts    [MaxBatchSize][]byte
+	addrs   [MaxBatchSize]netip.AddrPort
+}
+
+// NewBatchSender creates a dedicated BatchSender for one goroutine.
+func (p *PeerPool) NewBatchSender() *BatchSender {
+	return &BatchSender{pool: p}
+}
+
+// Send encrypts each item in place and transmits in batches of up to MaxBatchSize.
+func (s *BatchSender) Send(items []TxItem) error {
+	var firstErr error
+	p := s.pool
+	for start := 0; start < len(items); start += MaxBatchSize {
+		end := min(start+MaxBatchSize, len(items))
+		k := 0
+		for _, it := range items[start:end] {
+			sess := p.fastPeers[it.PeerID].Load()
+			if sess == nil || sess.closed.Load() {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%w: %d", ErrPeerNotConnected, it.PeerID)
+				}
+				continue
+			}
+			ap := sess.remoteAddr.Load()
+			if ap == nil || !ap.IsValid() {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%w: %d", ErrPeerNotConnected, it.PeerID)
+				}
+				continue
+			}
+			pkt, err := sess.encryptInPlace(it.Buf, it.PlainLen)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			s.pkts[k] = pkt
+			s.addrs[k] = *ap
+			k++
+			if sess.tracker != nil {
+				sess.tracker.recordTx(it.PlainLen)
+			}
+		}
+		if k > 0 {
+			if err := p.batchConn.WriteBatch(&s.txState, s.pkts[:k], s.addrs[:k]); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // SyncPeers updates the desired peer set and starts/stops outbound dial loops accordingly.
@@ -255,6 +332,7 @@ func (p *PeerPool) SyncPeers(peers []control.PeerInfo) {
 			delete(p.pendingInByPeer, id)
 		}
 	}
+	p.publishRXMapLocked()
 	for id, pi := range nextDesired {
 		if !pi.Dial || pi.Endpoint == "" {
 			continue
@@ -341,87 +419,118 @@ func (p *PeerPool) SnapshotMetrics() []control.LinkMetrics {
 }
 
 func (p *PeerPool) recvLoop() {
-	pktBuf := make([]byte, udpBufPoolSize)
-	plainBuf := make([]byte, udpBufPoolSize)
+	var rxBufs [MaxBatchSize][]byte
+	for i := range rxBufs {
+		rxBufs[i] = make([]byte, PacketBufSize)
+	}
+	var rxSizes [MaxBatchSize]int
+	var rxAddrs [MaxBatchSize]netip.AddrPort
+	var rxState rxBatchState
 	var respBuf [wire.ProbeFrameSize]byte
 
+	fwdSender := p.NewBatchSender()
+	dataBufs := make([][]byte, 0, MaxBatchSize)
+	dataLens := make([]int, 0, MaxBatchSize)
+	dataPeers := make([]uint8, 0, MaxBatchSize)
+	fwdItems := make([]TxItem, 0, MaxBatchSize)
+
 	for {
-		n, remoteAddr, err := p.udpConn.ReadFromUDPAddrPort(pktBuf)
+		n, err := p.batchConn.ReadBatch(&rxState, rxBufs[:], rxSizes[:], rxAddrs[:])
 		if err != nil {
 			if p.ctx.Err() != nil {
 				return
 			}
-			p.logger.Debug("UDP read error", "err", err)
-			continue
-		}
-		if n < 4 {
-			continue
-		}
-		remoteAddr = normalizeAddrPort(remoteAddr)
-		pkt := pktBuf[:n]
-		sid := binary.BigEndian.Uint32(pkt[0:4])
-		if sid == 0 {
-			p.handleHandshakeChunk(remoteAddr, pkt)
+			p.logger.Debug("UDP read batch error", "err", err)
 			continue
 		}
 
-		p.mu.RLock()
-		sess := p.sessionsByRX[sid]
-		p.mu.RUnlock()
-		if sess == nil {
-			continue
-		}
-		plain, err := sess.decrypt(plainBuf, pkt)
-		if err != nil {
-			continue
-		}
-		// WireGuard-style key confirmation: promote pending inbound session on first authenticated packet.
-		if sess.pendingIn.Load() {
-			p.promotePendingInbound(sess, remoteAddr)
-		}
-		// Authenticated NAT roaming update.
-		curAddr := sess.remoteAddr.Load()
-		if curAddr == nil || *curAddr != remoteAddr {
-			sess.remoteAddr.Store(new(remoteAddr))
-		}
-		if sess.tracker != nil {
-			sess.tracker.recordRx(len(plain))
-		}
+		dataBufs = dataBufs[:0]
+		dataLens = dataLens[:0]
+		dataPeers = dataPeers[:0]
+		fwdItems = fwdItems[:0]
+		rxLookup := *p.rxMap.Load()
 
-		typ, err := wire.FrameType(plain)
-		if err != nil {
-			continue
-		}
-		switch typ {
-		case wire.FrameData:
-			if p.cfg.OnData != nil {
-				p.cfg.OnData(sess.peerID, plain)
-			}
-		case wire.FrameProbeReq:
-			if sess.closed.Load() {
+		for i := range n {
+			pktLen := rxSizes[i]
+			if pktLen < 4 {
 				continue
 			}
-			_, seq, sendNS, err := wire.DecodeProbe(plain)
+			remoteAddr := normalizeAddrPort(rxAddrs[i])
+			pkt := rxBufs[i][:pktLen]
+			sid := binary.BigEndian.Uint32(pkt[0:4])
+			if sid == 0 {
+				p.handleHandshakeChunk(remoteAddr, bytes.Clone(pkt))
+				continue
+			}
+
+			sess := rxLookup[sid]
+			if sess == nil {
+				continue
+			}
+			plain, err := sess.decryptInPlace(pkt)
 			if err != nil {
 				continue
 			}
-			rn, err := wire.EncodeProbe(respBuf[:], wire.FrameProbeResp, seq, sendNS)
-			if err == nil {
-				_ = p.sendEncrypted(sess, respBuf[:rn])
+			// WireGuard-style key confirmation: promote pending inbound session on first authenticated packet.
+			if sess.pendingIn.Load() {
+				p.promotePendingInbound(sess, remoteAddr)
+				rxLookup = *p.rxMap.Load()
 			}
-		case wire.FrameProbeResp:
-			_, seq, sendNS, err := wire.DecodeProbe(plain)
-			if err != nil {
-				continue
-			}
-			rttMs := float64(time.Now().UnixNano()-sendNS) / 1e6
-			if rttMs < 0 {
-				rttMs = 0
+			// Authenticated NAT roaming update.
+			curAddr := sess.remoteAddr.Load()
+			if curAddr == nil || *curAddr != remoteAddr {
+				sess.remoteAddr.Store(new(remoteAddr))
 			}
 			if sess.tracker != nil {
-				if flippedUp := sess.tracker.recordReply(seq, time.Now(), rttMs); flippedUp && p.cfg.OnLinkChange != nil {
-					p.cfg.OnLinkChange(sess.peerID, true)
+				sess.tracker.recordRx(len(plain))
+			}
+
+			typ, err := wire.FrameType(plain)
+			if err != nil {
+				continue
+			}
+			switch typ {
+			case wire.FrameData:
+				if p.cfg.OnDataBatch != nil {
+					dataBufs = append(dataBufs, rxBufs[i])
+					dataLens = append(dataLens, len(plain))
+					dataPeers = append(dataPeers, sess.peerID)
+				} else if p.cfg.OnData != nil {
+					p.cfg.OnData(sess.peerID, plain)
 				}
+			case wire.FrameProbeReq:
+				if sess.closed.Load() {
+					continue
+				}
+				_, seq, sendNS, err := wire.DecodeProbe(plain)
+				if err != nil {
+					continue
+				}
+				rn, err := wire.EncodeProbe(respBuf[:], wire.FrameProbeResp, seq, sendNS)
+				if err == nil {
+					_ = p.sendEncrypted(sess, respBuf[:rn])
+				}
+			case wire.FrameProbeResp:
+				_, seq, sendNS, err := wire.DecodeProbe(plain)
+				if err != nil {
+					continue
+				}
+				rttMs := float64(time.Now().UnixNano()-sendNS) / 1e6
+				if rttMs < 0 {
+					rttMs = 0
+				}
+				if sess.tracker != nil {
+					if flippedUp := sess.tracker.recordReply(seq, time.Now(), rttMs); flippedUp && p.cfg.OnLinkChange != nil {
+						p.cfg.OnLinkChange(sess.peerID, true)
+					}
+				}
+			}
+		}
+
+		if len(dataBufs) > 0 && p.cfg.OnDataBatch != nil {
+			p.cfg.OnDataBatch(dataBufs, dataLens, dataPeers, &fwdItems)
+			if len(fwdItems) > 0 {
+				_ = fwdSender.Send(fwdItems)
 			}
 		}
 	}
@@ -530,6 +639,7 @@ func (p *PeerPool) installInboundSession(sess *aeadSession, remoteAddr netip.Add
 	if p.sessionsByPeer[sess.peerID] == nil {
 		p.sessionsByPeer[sess.peerID] = sess
 		p.sessionsByRX[sess.rxSID] = sess
+		p.publishRXMapLocked()
 		p.fastPeers[sess.peerID].Store(sess)
 		p.mu.Unlock()
 
@@ -548,6 +658,7 @@ func (p *PeerPool) installInboundSession(sess *aeadSession, remoteAddr netip.Add
 	sess.pendingIn.Store(true)
 	p.pendingInByPeer[sess.peerID] = sess
 	p.sessionsByRX[sess.rxSID] = sess
+	p.publishRXMapLocked()
 	p.mu.Unlock()
 
 	p.logger.Debug("pending inbound session staged", "peer", sess.peerID, "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
@@ -579,6 +690,7 @@ func (p *PeerPool) promotePendingInbound(sess *aeadSession, remoteAddr netip.Add
 		p.prevByPeer[sess.peerID] = cur
 	}
 	p.sessionsByPeer[sess.peerID] = sess
+	p.publishRXMapLocked()
 	p.fastPeers[sess.peerID].Store(sess)
 	p.mu.Unlock()
 
@@ -609,6 +721,7 @@ func (p *PeerPool) installOutboundSession(sess *aeadSession, remoteAddr netip.Ad
 	}
 	p.sessionsByPeer[sess.peerID] = sess
 	p.sessionsByRX[sess.rxSID] = sess
+	p.publishRXMapLocked()
 	p.fastPeers[sess.peerID].Store(sess)
 	p.mu.Unlock()
 
@@ -775,12 +888,14 @@ func (p *PeerPool) maintenanceLoop() {
 			idleCutoff := now.Add(-p.cfg.IdleTimeout).UnixNano()
 
 			var dropped []uint8
+			rxDirty := false
 			p.mu.Lock()
 			for id, pend := range p.pendingInByPeer {
 				if now.Sub(pend.createdAt) >= pendingInTTL {
 					pend.closed.Store(true)
 					delete(p.sessionsByRX, pend.rxSID)
 					delete(p.pendingInByPeer, id)
+					rxDirty = true
 				}
 			}
 			for id, prev := range p.prevByPeer {
@@ -788,6 +903,7 @@ func (p *PeerPool) maintenanceLoop() {
 					prev.closed.Store(true)
 					delete(p.sessionsByRX, prev.rxSID)
 					delete(p.prevByPeer, id)
+					rxDirty = true
 				}
 			}
 			for id, cur := range p.sessionsByPeer {
@@ -798,6 +914,7 @@ func (p *PeerPool) maintenanceLoop() {
 						delete(p.sessionsByRX, cur.rxSID)
 						delete(p.sessionsByPeer, id)
 						p.fastPeers[id].Store(nil)
+						rxDirty = true
 						if prev := p.prevByPeer[id]; prev != nil {
 							prev.closed.Store(true)
 							delete(p.sessionsByRX, prev.rxSID)
@@ -808,6 +925,9 @@ func (p *PeerPool) maintenanceLoop() {
 						}
 					}
 				}
+			}
+			if rxDirty {
+				p.publishRXMapLocked()
 			}
 			p.mu.Unlock()
 

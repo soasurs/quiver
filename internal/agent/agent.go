@@ -86,7 +86,11 @@ func New(opts Options) (*Agent, error) {
 		}
 		dev = opened
 		ownsTUN = true
-		logger.Info("TUN interface ready", "name", opened.Name(), "mtu", opened.MTU())
+		vnet := false
+		if vr, ok := opened.(interface{ VNetHdr() bool }); ok {
+			vnet = vr.VNetHdr()
+		}
+		logger.Info("TUN interface ready", "name", opened.Name(), "mtu", opened.MTU(), "vnet_hdr", vnet)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -111,7 +115,7 @@ func New(opts Options) (*Agent, error) {
 		KeyPEM:        opts.KeyPEM,
 		ProbeInterval: cfg.probeInterval(),
 		Logger:        logger.With("component", "pool"),
-		OnData:        a.handleIncomingFrame,
+		OnDataBatch:   a.handleIncomingBatch,
 		OnLinkChange: func(peerID uint8, up bool) {
 			logger.Info("link state changed", "peer", peerID, "up", up)
 			select {
@@ -228,30 +232,58 @@ func (a *Agent) Close() error {
 	return nil
 }
 
-func (a *Agent) handleIncomingFrame(_ uint8, frame []byte) {
-	nextHop, isFinal, err := wire.AdvanceHop(frame)
-	if err != nil {
-		a.logger.Debug("drop malformed frame", "err", err)
-		return
+func (a *Agent) handleIncomingBatch(bufs [][]byte, plainLens []int, _ []uint8, fwdOut *[]transport.TxItem) {
+	const frameOff = transport.DataHeadroom - wire.HeaderSize
+	var localBufs [transport.MaxBatchSize][]byte
+	var localSizes [transport.MaxBatchSize]int
+	localN := 0
+
+	for i := range bufs {
+		plen := plainLens[i]
+		frame := bufs[i][frameOff : frameOff+plen]
+		nextHop, isFinal, err := wire.AdvanceHop(frame)
+		if err != nil {
+			a.logger.Debug("drop malformed frame", "err", err)
+			continue
+		}
+		if isFinal {
+			if nextHop != a.cfg.NodeID {
+				a.logger.Debug("drop frame for wrong final node", "dst", nextHop, "local", a.cfg.NodeID)
+				continue
+			}
+			if a.tunDev == nil {
+				a.logger.Debug("relay received frame addressed to itself")
+				continue
+			}
+			localBufs[localN] = bufs[i]
+			localSizes[localN] = plen - wire.HeaderSize
+			localN++
+			continue
+		}
+		*fwdOut = append(*fwdOut, transport.TxItem{
+			PeerID:   nextHop,
+			Buf:      bufs[i],
+			PlainLen: plen,
+		})
 	}
-	if isFinal {
-		if nextHop != a.cfg.NodeID {
-			a.logger.Debug("drop frame for wrong final node", "dst", nextHop, "local", a.cfg.NodeID)
+
+	if localN > 0 {
+		if bd, ok := a.tunDev.(tun.BatchDevice); ok {
+			_ = bd.WriteBatch(localBufs[:localN], localSizes[:localN], transport.DataHeadroom)
 			return
 		}
-		if a.tunDev == nil {
-			a.logger.Debug("relay received frame addressed to itself")
-			return
+		for i := range localN {
+			_, _ = a.tunDev.Write(localBufs[i][transport.DataHeadroom : transport.DataHeadroom+localSizes[i]])
 		}
-		_, _ = a.tunDev.Write(frame[wire.HeaderSize:])
-		return
-	}
-	if err := a.pool.SendData(nextHop, frame); err != nil {
-		a.logger.Debug("forward frame failed", "next_hop", nextHop, "err", err)
 	}
 }
 
 func (a *Agent) tunReadLoop() {
+	if bd, ok := a.tunDev.(tun.BatchDevice); ok {
+		a.tunReadBatchLoop(bd)
+		return
+	}
+
 	mtu := a.tunDev.MTU()
 	if mtu <= 0 {
 		mtu = 1300
@@ -292,6 +324,87 @@ func (a *Agent) tunReadLoop() {
 					_, _ = a.tunDev.Write(ptb)
 				}
 			}
+		}
+	}
+}
+
+func (a *Agent) tunReadBatchLoop(bd tun.BatchDevice) {
+	const frameOff = transport.DataHeadroom - wire.HeaderSize
+	batchSz := min(max(bd.BatchSize(), 1), transport.MaxBatchSize)
+	bufs := make([][]byte, batchSz)
+	for i := range bufs {
+		bufs[i] = make([]byte, transport.PacketBufSize)
+	}
+	sizes := make([]int, batchSz)
+	txItems := make([]transport.TxItem, 0, batchSz)
+	sender := a.pool.NewBatchSender()
+
+	for {
+		n, err := bd.ReadBatch(bufs, sizes, transport.DataHeadroom)
+		if err != nil {
+			if a.ctx.Err() != nil {
+				return
+			}
+			a.logger.Warn("TUN read batch error", "err", err)
+			return
+		}
+
+		txItems = txItems[:0]
+		var lastDst netip.Addr
+		var lastPath []uint8
+
+		for i := range n {
+			sz := sizes[i]
+			pkt := bufs[i][transport.DataHeadroom : transport.DataHeadroom+sz]
+			dst, ok := extractDstIP(pkt)
+			if !ok {
+				continue
+			}
+			var path []uint8
+			if dst == lastDst && len(lastPath) > 0 {
+				path = lastPath
+			} else {
+				var found bool
+				path, _, found = a.fib.Lookup(dst, a.pool.IsPeerUp)
+				if !found || len(path) == 0 {
+					continue
+				}
+				lastDst = dst
+				lastPath = path
+			}
+
+			plainLen := wire.HeaderSize + sz
+			if plainLen > transport.MaxPlaintextSize {
+				minMTU := 576
+				if dst.Is6() {
+					minMTU = 1280
+				}
+				effMTU := uint16(max(transport.MaxPlaintextSize-wire.HeaderSize, minMTU))
+				if ptb, ok := tun.BuildPacketTooBig(pkt, effMTU); ok {
+					_, _ = a.tunDev.Write(ptb)
+				}
+				continue
+			}
+
+			var hdr wire.Header
+			hdr.Version = wire.Version
+			hdr.Type = wire.FrameData
+			hdr.TTL = wire.DefaultTTL
+			hdr.HopIdx = 0
+			hdr.HopCnt = uint8(len(path))
+			copy(hdr.Path[:], path)
+			if err := wire.EncodeHeader(bufs[i][frameOff:transport.DataHeadroom], hdr); err != nil {
+				continue
+			}
+			txItems = append(txItems, transport.TxItem{
+				PeerID:   path[0],
+				Buf:      bufs[i],
+				PlainLen: plainLen,
+			})
+		}
+
+		if len(txItems) > 0 {
+			_ = sender.Send(txItems)
 		}
 	}
 }
