@@ -38,3 +38,20 @@ func ListenUDP(addr string, fwmark int) (*net.UDPConn, error) {
 	}
 	return pc.(*net.UDPConn), nil
 }
+
+// SetControlQoS marks a UDP control-plane socket for strict interactive priority
+// (Linux fq Band 0 via SO_PRIORITY=6 and DSCP CS6 via IP_TOS/IPV6_TCLASS=0xc0).
+func SetControlQoS(conn *net.UDPConn) {
+	if conn == nil {
+		return
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PRIORITY, 6)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TOS, 0xc0)
+		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_TCLASS, 0xc0)
+	})
+}

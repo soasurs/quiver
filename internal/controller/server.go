@@ -24,6 +24,7 @@ import (
 	"github.com/soasurs/quiver/internal/control"
 	"github.com/soasurs/quiver/internal/pce"
 	"github.com/soasurs/quiver/internal/pki"
+	"github.com/soasurs/quiver/internal/transport"
 )
 
 // Config defines the controller configuration file schema.
@@ -148,6 +149,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("controller: listen UDP %s: %w", opts.ListenAddr, err)
 	}
+	transport.SetControlQoS(udpConn)
 	tr := &quic.Transport{Conn: udpConn}
 	ln, err := tr.Listen(serverTLS, &quic.Config{
 		KeepAlivePeriod: 10 * time.Second,

@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"errors"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -402,5 +403,152 @@ func TestResponderRestartAutoRecovery(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for data frame after responder restart recovery")
+	}
+}
+
+func TestDroppedRespNoZombieDeadlock(t *testing.T) {
+	caCert, caKey, err := pki.GenerateCA("DroppedResp Test", 0)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	c1, k1, _ := pki.IssueNodeCert(caCert, caKey, 1, "n1", 0)
+	c2, k2, _ := pki.IssueNodeCert(caCert, caKey, 2, "n2", 0)
+	_, leaf1, priv1, err := pki.LoadIdentity(caCert, c1, k1)
+	if err != nil {
+		t.Fatalf("LoadIdentity 1: %v", err)
+	}
+
+	gotData := make(chan []byte, 4)
+	p1, err := NewPeerPool(Config{
+		NodeID:        1,
+		ListenAddr:    "127.0.0.1:0",
+		CAPEM:         caCert,
+		CertPEM:       c1,
+		KeyPEM:        k1,
+		ProbeInterval: 100 * time.Millisecond,
+		ProbeTimeout:  200 * time.Millisecond,
+		MissLimit:     3,
+		IdleTimeout:   350 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerPool p1: %v", err)
+	}
+	defer p1.Close()
+
+	p2, err := NewPeerPool(Config{
+		NodeID:        2,
+		ListenAddr:    "127.0.0.1:0",
+		CAPEM:         caCert,
+		CertPEM:       c2,
+		KeyPEM:        k2,
+		ProbeInterval: 100 * time.Millisecond,
+		ProbeTimeout:  200 * time.Millisecond,
+		MissLimit:     3,
+		IdleTimeout:   350 * time.Millisecond,
+		OnData: func(from uint8, frame []byte) {
+			if from == 1 {
+				gotData <- bytes.Clone(frame)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPeerPool p2: %v", err)
+	}
+	defer p2.Close()
+
+	p1.Start()
+	p2.Start()
+	p2.SyncPeers([]control.PeerInfo{{NodeID: 1, Role: control.RoleOversea, Dial: false}})
+	p1.SyncPeers([]control.PeerInfo{{NodeID: 2, Role: control.RoleOversea, Endpoint: p2.LocalAddr().String(), Dial: true}})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if p1.IsPeerUp(2) && p2.IsPeerUp(1) && p2.ActiveRXSessionID(1) != 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	origRespRX := p2.ActiveRXSessionID(1)
+	if origRespRX == 0 || !p1.IsPeerUp(2) || !p2.IsPeerUp(1) {
+		t.Fatal("initial session did not come up")
+	}
+
+	// Simulate an Init arriving at responder p2 from a third socket whose Resp never reaches p1.
+	spoofConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP spoof: %v", err)
+	}
+	defer spoofConn.Close()
+	p2Addr := p2.LocalAddr().(*net.UDPAddr)
+
+	pend, err := buildHandshakeInit(1, 2, leaf1, priv1, time.Now())
+	if err != nil {
+		t.Fatalf("buildHandshakeInit: %v", err)
+	}
+	for _, ch := range pend.rawChunks {
+		if _, err := spoofConn.WriteToUDP(ch, p2Addr); err != nil {
+			t.Fatalf("WriteToUDP init chunk: %v", err)
+		}
+	}
+
+	readResp := func() int {
+		_ = spoofConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		buf := make([]byte, 2048)
+		count := 0
+		for {
+			n, _, err := spoofConn.ReadFromUDP(buf)
+			if err != nil {
+				break
+			}
+			if n >= hsChunkHeaderSize && buf[4] == hsMagic0 && buf[5] == hsMagic1 && buf[6] == hsMsgResp {
+				count++
+			}
+			_ = spoofConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		}
+		return count
+	}
+	firstRespChunks := readResp()
+	if firstRespChunks == 0 {
+		t.Fatal("expected responder to emit initial Resp chunks")
+	}
+
+	// Responder must keep original active session (not switch before initiator confirms).
+	if got := p2.ActiveRXSessionID(1); got != origRespRX {
+		t.Fatalf("responder prematurely switched rxSID from %d to %d before key confirmation", origRespRX, got)
+	}
+
+	// Resending the exact same Init chunks within recentRespTTL must trigger cached Resp retry.
+	for _, ch := range pend.rawChunks {
+		if _, err := spoofConn.WriteToUDP(ch, p2Addr); err != nil {
+			t.Fatalf("WriteToUDP retry chunk: %v", err)
+		}
+	}
+	retryRespChunks := readResp()
+	if retryRespChunks != firstRespChunks {
+		t.Fatalf("expected cached Resp retry (%d chunks), got %d", firstRespChunks, retryRespChunks)
+	}
+
+	// Wait past IdleTimeout + 250ms while confirming both peers stay healthy with zero zombie deadlock.
+	time.Sleep(600 * time.Millisecond)
+	if !p1.IsPeerUp(2) || !p2.IsPeerUp(1) {
+		t.Fatalf("zombie deadlock detected: p1->2=%v p2->1=%v", p1.IsPeerUp(2), p2.IsPeerUp(1))
+	}
+	if got := p2.ActiveRXSessionID(1); got != origRespRX {
+		t.Fatalf("responder rxSID unexpectedly changed to %d (want %d)", got, origRespRX)
+	}
+
+	payload := []byte("still-alive-after-dropped-resp")
+	frame := make([]byte, wire.HeaderSize+len(payload))
+	fn, _ := wire.EncodeDataFrame(frame, []uint8{2}, 0, payload)
+	if err := p1.SendData(2, frame[:fn]); err != nil {
+		t.Fatalf("SendData after dropped Resp: %v", err)
+	}
+	select {
+	case recv := <-gotData:
+		if !bytes.Equal(recv[wire.HeaderSize:], payload) {
+			t.Fatalf("payload mismatch: got %q", recv[wire.HeaderSize:])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for data frame after dropped Resp")
 	}
 }

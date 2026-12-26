@@ -1060,7 +1060,7 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 				newEvents = append(newEvents, ev)
 			}
 
-			// Compute node-disjoint backup path against current primary intermediates.
+			// Compute node-disjoint backup path against current primary intermediates with hysteresis.
 			var backup []uint8
 			if len(st.primary) > 0 {
 				excluded := make(map[uint8]bool)
@@ -1071,13 +1071,14 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 					excluded[hop] = true
 				}
 				if len(excluded) > 0 {
-					var bok bool
-					backup, _, _, _, _, bok = e.computePolicyPathLocked(a, b, pp, excluded, true)
+					activeExcluded := excluded
+					candBackup, candCost, candStandby, _, _, bok := e.computePolicyPathLocked(a, b, pp, excluded, true)
 					if !bok && len(excluded) > 1 && (pp == nil || pp.Mode != PathPolicyStrict || !slices.Contains(pp.Via, st.primary[0])) {
 						// Fall back to excluding only the first hop.
-						firstOnly := map[uint8]bool{st.primary[0]: true}
-						backup, _, _, _, _, _ = e.computePolicyPathLocked(a, b, pp, firstOnly, true)
+						activeExcluded = map[uint8]bool{st.primary[0]: true}
+						candBackup, candCost, candStandby, _, _, bok = e.computePolicyPathLocked(a, b, pp, activeExcluded, true)
 					}
+					backup = e.selectBackupWithHysteresisLocked(a, b, pp, activeExcluded, st.backup, candBackup, candCost, candStandby, bok)
 				}
 			}
 			st.backup = slices.Clone(backup)
@@ -1122,4 +1123,40 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 		})
 	}
 	return fibs, newEvents
+}
+
+func (e *Engine) selectBackupWithHysteresisLocked(
+	a, b uint8,
+	pp *PathPolicy,
+	activeExcluded map[uint8]bool,
+	oldBackup, candBackup []uint8,
+	candCost float64,
+	candStandby, candOK bool,
+) []uint8 {
+	if !candOK || len(candBackup) == 0 {
+		return nil
+	}
+	if len(oldBackup) == 0 || slices.Equal(oldBackup, candBackup) {
+		return candBackup
+	}
+	for _, hop := range oldBackup[:len(oldBackup)-1] {
+		if activeExcluded[hop] {
+			return candBackup
+		}
+	}
+	if pp != nil && pp.Mode == PathPolicyStrict && !e.pathSatisfiesPolicyLocked(oldBackup, pp) {
+		return candBackup
+	}
+	oldStandby := e.pathUsesStandbyLocked(oldBackup)
+	oldCost, oldOK := e.evalPathLocked(a, b, oldBackup, false, true)
+	if !oldOK {
+		return candBackup
+	}
+	if oldStandby && !candStandby {
+		return candBackup
+	}
+	if oldStandby == candStandby && candCost <= oldCost*(1.0-e.policy.HysteresisRatio) {
+		return candBackup
+	}
+	return oldBackup
 }

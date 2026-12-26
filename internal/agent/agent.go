@@ -138,6 +138,7 @@ func New(opts Options) (*Agent, error) {
 			ListenAddr:  cfg.ControlRelay.ListenAddr,
 			TargetAddr:  cfg.ControlRelay.TargetAddr,
 			FWMark:      cfg.FWMark,
+			ControlQoS:  true,
 			IdleTimeout: idle,
 			Logger:      logger.With("component", "ctrl_relay"),
 		})
@@ -367,6 +368,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 		return err
 	}
 	defer udpConn.Close()
+	transport.SetControlQoS(udpConn)
 	tr := &quic.Transport{Conn: udpConn}
 	defer tr.Close()
 

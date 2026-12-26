@@ -18,3 +18,6 @@ func ListenUDP(addr string, _ int) (*net.UDPConn, error) {
 	_ = conn.SetWriteBuffer(4 * 1024 * 1024)
 	return conn, nil
 }
+
+// SetControlQoS is a no-op on non-Linux platforms.
+func SetControlQoS(_ *net.UDPConn) {}

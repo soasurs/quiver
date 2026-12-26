@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/soasurs/quiver/internal/control"
@@ -11,7 +12,7 @@ import (
 
 const (
 	defaultWindowDuration = 30 * time.Second
-	defaultMissThreshold  = 3
+	defaultMissThreshold  = 5
 )
 
 type probeSample struct {
@@ -25,13 +26,13 @@ type probeTracker struct {
 	peerID       uint8
 	window       time.Duration
 	missLimit    int
-	up           bool
+	up           atomic.Bool
 	consecMisses int
 	nextSeq      uint32
 	pending      map[uint32]time.Time
 	samples      []probeSample
-	txBytes      uint64
-	rxBytes      uint64
+	txBytes      atomic.Uint64
+	rxBytes      atomic.Uint64
 	lastRateAt   time.Time
 	lastTxBytes  uint64
 	lastRxBytes  uint64
@@ -58,10 +59,10 @@ func newProbeTracker(peerID uint8, window time.Duration, missLimit int) *probeTr
 func (p *probeTracker) setConnected(up bool) (flipped bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.up == up {
+	if p.up.Load() == up {
 		return false
 	}
-	p.up = up
+	p.up.Store(up)
 	if up {
 		p.consecMisses = 0
 		clear(p.pending)
@@ -70,15 +71,11 @@ func (p *probeTracker) setConnected(up bool) (flipped bool) {
 }
 
 func (p *probeTracker) recordTx(n int) {
-	p.mu.Lock()
-	p.txBytes += uint64(n)
-	p.mu.Unlock()
+	p.txBytes.Add(uint64(n))
 }
 
 func (p *probeTracker) recordRx(n int) {
-	p.mu.Lock()
-	p.rxBytes += uint64(n)
-	p.mu.Unlock()
+	p.rxBytes.Add(uint64(n))
 }
 
 func (p *probeTracker) nextProbe(now time.Time, probeTimeout time.Duration) (seq uint32, flippedDown bool) {
@@ -91,8 +88,8 @@ func (p *probeTracker) nextProbe(now time.Time, probeTimeout time.Duration) (seq
 			delete(p.pending, s)
 			p.samples = append(p.samples, probeSample{at: now, ok: false})
 			p.consecMisses++
-			if p.up && p.consecMisses >= p.missLimit {
-				p.up = false
+			if p.up.Load() && p.consecMisses >= p.missLimit {
+				p.up.Store(false)
 				flippedDown = true
 			}
 		}
@@ -113,8 +110,8 @@ func (p *probeTracker) recordReply(seq uint32, now time.Time, rttMs float64) (fl
 	delete(p.pending, seq)
 	p.consecMisses = 0
 	p.samples = append(p.samples, probeSample{at: now, rttMs: rttMs, ok: true})
-	if !p.up {
-		p.up = true
+	if !p.up.Load() {
+		p.up.Store(true)
 		flippedUp = true
 	}
 	p.pruneLocked(now)
@@ -133,9 +130,7 @@ func (p *probeTracker) pruneLocked(now time.Time) {
 }
 
 func (p *probeTracker) isUp() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.up
+	return p.up.Load()
 }
 
 func (p *probeTracker) snapshot(now time.Time) control.LinkMetrics {
@@ -143,12 +138,14 @@ func (p *probeTracker) snapshot(now time.Time) control.LinkMetrics {
 	defer p.mu.Unlock()
 	p.pruneLocked(now)
 
+	tx := p.txBytes.Load()
+	rx := p.rxBytes.Load()
 	elapsed := now.Sub(p.lastRateAt).Seconds()
 	if elapsed >= 0.5 {
-		p.txBps = uint64(float64(p.txBytes-p.lastTxBytes) * 8.0 / elapsed)
-		p.rxBps = uint64(float64(p.rxBytes-p.lastRxBytes) * 8.0 / elapsed)
-		p.lastTxBytes = p.txBytes
-		p.lastRxBytes = p.rxBytes
+		p.txBps = uint64(float64(tx-p.lastTxBytes) * 8.0 / elapsed)
+		p.rxBps = uint64(float64(rx-p.lastRxBytes) * 8.0 / elapsed)
+		p.lastTxBytes = tx
+		p.lastRxBytes = rx
 		p.lastRateAt = now
 	}
 
@@ -174,7 +171,7 @@ func (p *probeTracker) snapshot(now time.Time) control.LinkMetrics {
 	}
 	return control.LinkMetrics{
 		PeerID:   p.peerID,
-		Up:       p.up,
+		Up:       p.up.Load(),
 		RTTP50Ms: p50,
 		RTTP95Ms: p95,
 		JitterMs: jit,

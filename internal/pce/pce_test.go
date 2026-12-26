@@ -596,3 +596,62 @@ func TestPathPolicyWaypointAndAvoid(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupPathHysteresis(t *testing.T) {
+	e := NewEngine(DefaultPolicy())
+	e.UpsertNode(NodeSpec{NodeID: 1, Name: "a", Role: control.RoleDomestic, Prefixes: []string{"10.200.1.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 2, Name: "b", Role: control.RoleOversea, Prefixes: []string{"10.200.2.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 101, Name: "r1", Role: control.RoleRelay})
+	e.UpsertNode(NodeSpec{NodeID: 102, Name: "r2", Role: control.RoleRelay, Standby: true})
+	e.UpsertNode(NodeSpec{NodeID: 103, Name: "r3", Role: control.RoleRelay, Standby: true})
+
+	e.SetAllowedLinks([]LinkSpec{
+		{Dialer: 1, Listener: 101},
+		{Dialer: 101, Listener: 2},
+		{Dialer: 1, Listener: 102},
+		{Dialer: 102, Listener: 2},
+		{Dialer: 1, Listener: 103},
+		{Dialer: 103, Listener: 2},
+	})
+
+	set := func(u, v uint8, up bool, rtt, loss float64) {
+		e.UpdateLinkReport(u, []control.LinkMetrics{{PeerID: v, Up: up, RTTP50Ms: rtt, LossPct: loss}})
+		e.UpdateLinkReport(v, []control.LinkMetrics{{PeerID: u, Up: up, RTTP50Ms: rtt, LossPct: loss}})
+	}
+	set(1, 101, true, 5, 0)
+	set(101, 2, true, 5, 0)
+	set(1, 102, true, 20, 0)
+	set(102, 2, true, 20, 0) // backup cost 40
+	set(1, 103, true, 25, 0)
+	set(103, 2, true, 25, 0) // backup cost 50
+
+	t0 := time.Unix(8000, 0)
+	fibs, _ := e.ComputeAll(t0)
+	fe, ok := findEntry(fibs[1], "10.200.2.0/24")
+	if !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 2}) || !slices.Equal(fe.BackupPath, []uint8{102, 2}) {
+		t.Fatalf("initial paths unexpected: primary=%v backup=%v", fe.PrimaryPath, fe.BackupPath)
+	}
+
+	// Small jitter: 102 rises to cost 58 while 103 is cost 50 (~14% better, below 30% hysteresis).
+	set(1, 102, true, 29, 0)
+	set(102, 2, true, 29, 0)
+	fibs, _ = e.ComputeAll(t0.Add(5 * time.Second))
+	if fe, _ := findEntry(fibs[1], "10.200.2.0/24"); !slices.Equal(fe.BackupPath, []uint8{102, 2}) {
+		t.Fatalf("expected backup hysteresis to keep [102 2], got %v", fe.BackupPath)
+	}
+
+	// Significant improvement: 103 drops to cost 20 (65% better than 58) -> switches backup to [103 2].
+	set(1, 103, true, 10, 0)
+	set(103, 2, true, 10, 0)
+	fibs, _ = e.ComputeAll(t0.Add(10 * time.Second))
+	if fe, _ := findEntry(fibs[1], "10.200.2.0/24"); !slices.Equal(fe.BackupPath, []uint8{103, 2}) {
+		t.Fatalf("expected >30%% improvement to switch backup to [103 2], got %v", fe.BackupPath)
+	}
+
+	// Backup failure: 103 goes down -> immediately switches backup back to [102 2].
+	set(1, 103, false, 0, 100)
+	fibs, _ = e.ComputeAll(t0.Add(15 * time.Second))
+	if fe, _ := findEntry(fibs[1], "10.200.2.0/24"); !slices.Equal(fe.BackupPath, []uint8{102, 2}) {
+		t.Fatalf("expected backup failure to switch back to [102 2], got %v", fe.BackupPath)
+	}
+}

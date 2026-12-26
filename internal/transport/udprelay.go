@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,12 +21,13 @@ type UDPRelayConfig struct {
 	ListenAddr  string
 	TargetAddr  string
 	FWMark      int
+	ControlQoS  bool
 	IdleTimeout time.Duration
 	Logger      *slog.Logger
 }
 
 type relaySession struct {
-	clientAddr *net.UDPAddr
+	clientAddr netip.AddrPort
 	upstream   *net.UDPConn
 	lastActive atomic.Int64
 	cancel     context.CancelFunc
@@ -37,14 +39,14 @@ type UDPRelay struct {
 	cfg        UDPRelayConfig
 	logger     *slog.Logger
 	listenConn *net.UDPConn
-	targetAddr *net.UDPAddr
+	targetAddr netip.AddrPort
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
 	mu       sync.Mutex
-	sessions map[string]*relaySession
+	sessions map[netip.AddrPort]*relaySession
 }
 
 // NewUDPRelay binds the relay listening UDP socket and resolves TargetAddr.
@@ -67,15 +69,18 @@ func NewUDPRelay(cfg UDPRelayConfig) (*UDPRelay, error) {
 	if err != nil {
 		return nil, fmt.Errorf("udprelay: listen %q: %w", cfg.ListenAddr, err)
 	}
+	if cfg.ControlQoS {
+		SetControlQoS(listenConn)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &UDPRelay{
 		cfg:        cfg,
 		logger:     logger,
 		listenConn: listenConn,
-		targetAddr: targetAddr,
+		targetAddr: normalizeAddrPort(targetAddr.AddrPort()),
 		ctx:        ctx,
 		cancel:     cancel,
-		sessions:   make(map[string]*relaySession),
+		sessions:   make(map[netip.AddrPort]*relaySession),
 	}, nil
 }
 
@@ -110,7 +115,7 @@ func (r *UDPRelay) Close() error {
 func (r *UDPRelay) readLoop() {
 	buf := make([]byte, relayBufSize)
 	for {
-		n, clientAddr, err := r.listenConn.ReadFromUDP(buf)
+		n, clientAddr, err := r.listenConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -118,56 +123,55 @@ func (r *UDPRelay) readLoop() {
 			r.logger.Debug("udprelay read error", "err", err)
 			continue
 		}
+		clientAddr = normalizeAddrPort(clientAddr)
 		sess, err := r.getOrCreateSession(clientAddr)
 		if err != nil {
 			r.logger.Warn("udprelay upstream open failed", "client", clientAddr.String(), "err", err)
 			continue
 		}
 		sess.lastActive.Store(time.Now().UnixNano())
-		_, _ = sess.upstream.WriteToUDP(buf[:n], r.targetAddr)
+		_, _ = sess.upstream.WriteToUDPAddrPort(buf[:n], r.targetAddr)
 	}
 }
 
-func (r *UDPRelay) getOrCreateSession(clientAddr *net.UDPAddr) (*relaySession, error) {
-	key := clientAddr.String()
+func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if sess, ok := r.sessions[key]; ok {
+	if sess, ok := r.sessions[clientAddr]; ok {
 		return sess, nil
 	}
 	bindAddr := "0.0.0.0:0"
-	if r.targetAddr.IP != nil && r.targetAddr.IP.To4() == nil {
+	if r.targetAddr.Addr().Is6() {
 		bindAddr = "[::]:0"
 	}
 	upstream, err := ListenUDP(bindAddr, r.cfg.FWMark)
 	if err != nil {
 		return nil, err
 	}
-	sCtx, sCancel := context.WithCancel(r.ctx)
-	addrCopy := *clientAddr
-	if clientAddr.IP != nil {
-		addrCopy.IP = append(net.IP(nil), clientAddr.IP...)
+	if r.cfg.ControlQoS {
+		SetControlQoS(upstream)
 	}
+	sCtx, sCancel := context.WithCancel(r.ctx)
 	sess := &relaySession{
-		clientAddr: &addrCopy,
+		clientAddr: clientAddr,
 		upstream:   upstream,
 		cancel:     sCancel,
 	}
 	sess.lastActive.Store(time.Now().UnixNano())
-	r.sessions[key] = sess
+	r.sessions[clientAddr] = sess
 
 	r.wg.Go(func() {
 		defer func() {
 			r.mu.Lock()
-			if cur := r.sessions[key]; cur == sess {
-				delete(r.sessions, key)
+			if cur := r.sessions[clientAddr]; cur == sess {
+				delete(r.sessions, clientAddr)
 			}
 			r.mu.Unlock()
 			_ = upstream.Close()
 		}()
 		buf := make([]byte, relayBufSize)
 		for {
-			n, _, err := upstream.ReadFromUDP(buf)
+			n, _, err := upstream.ReadFromUDPAddrPort(buf)
 			if err != nil {
 				if sCtx.Err() != nil || r.ctx.Err() != nil {
 					return
@@ -175,7 +179,7 @@ func (r *UDPRelay) getOrCreateSession(clientAddr *net.UDPAddr) (*relaySession, e
 				return
 			}
 			sess.lastActive.Store(time.Now().UnixNano())
-			_, _ = r.listenConn.WriteToUDP(buf[:n], sess.clientAddr)
+			_, _ = r.listenConn.WriteToUDPAddrPort(buf[:n], sess.clientAddr)
 		}
 	})
 	return sess, nil

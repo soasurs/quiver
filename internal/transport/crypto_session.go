@@ -13,7 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,8 +30,11 @@ const (
 	aeadTagSize    = 16
 
 	defaultRekeyInterval      = 50 * time.Minute
-	defaultRekeyGrace         = 60 * time.Second
+	defaultRekeyGrace         = 30 * time.Second
 	defaultSessionIdleTimeout = 45 * time.Second
+	pendingInTTL              = 15 * time.Second
+	recentRespTTL             = 5 * time.Second
+	recentRespMaxSize         = 64
 	maxPacketsPerKey          = uint64(1) << 32
 
 	hsMagic0          = 0x51
@@ -154,22 +157,20 @@ type aeadSession struct {
 	txAEAD     cipher.AEAD
 	txCounter  atomic.Uint64
 	replay     replayWindow
-	remoteAddr atomic.Pointer[net.UDPAddr]
+	remoteAddr atomic.Pointer[netip.AddrPort]
 	createdAt  time.Time
 	lastRxNS   atomic.Int64
+	demotedAt  atomic.Int64
+	pendingIn  atomic.Bool
 	closed     atomic.Bool
 	tracker    *probeTracker
 }
 
-func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
-	if addr == nil {
-		return nil
+func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if !ap.IsValid() {
+		return ap
 	}
-	cp := *addr
-	if addr.IP != nil {
-		cp.IP = append(net.IP(nil), addr.IP...)
-	}
-	return &cp
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
 func (s *aeadSession) encrypt(dst, plaintext []byte) ([]byte, error) {
@@ -392,6 +393,89 @@ func (c *initReplayCache) pruneLocked(now time.Time) {
 	for k, at := range c.seen {
 		if at.Before(cutoff) {
 			delete(c.seen, k)
+		}
+	}
+}
+
+func extractInitKey(payload []byte) (initID uint8, nonce [16]byte, ok bool) {
+	if len(payload) < 32 {
+		return 0, nonce, false
+	}
+	initID = payload[1]
+	copy(nonce[:], payload[16:32])
+	return initID, nonce, true
+}
+
+type cachedResp struct {
+	addr      netip.AddrPort
+	chunks    [][]byte
+	createdAt time.Time
+}
+
+type recentRespCache struct {
+	mu      sync.Mutex
+	entries map[initNonceKey]cachedResp
+}
+
+func newRecentRespCache() *recentRespCache {
+	return &recentRespCache{entries: make(map[initNonceKey]cachedResp)}
+}
+
+func (c *recentRespCache) put(nodeID uint8, nonce [16]byte, addr netip.AddrPort, chunks [][]byte, now time.Time) {
+	k := initNonceKey{nodeID: nodeID, nonce: nonce}
+	cpChunks := make([][]byte, len(chunks))
+	for i, ch := range chunks {
+		cp := make([]byte, len(ch))
+		copy(cp, ch)
+		cpChunks[i] = cp
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if len(c.entries) >= recentRespMaxSize {
+		var oldestKey initNonceKey
+		var oldestAt time.Time
+		first := true
+		for ek, ev := range c.entries {
+			if first || ev.createdAt.Before(oldestAt) {
+				oldestKey = ek
+				oldestAt = ev.createdAt
+				first = false
+			}
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.entries[k] = cachedResp{
+		addr:      normalizeAddrPort(addr),
+		chunks:    cpChunks,
+		createdAt: now,
+	}
+}
+
+func (c *recentRespCache) get(nodeID uint8, nonce [16]byte, addr netip.AddrPort, now time.Time) ([][]byte, bool) {
+	k := initNonceKey{nodeID: nodeID, nonce: nonce}
+	norm := normalizeAddrPort(addr)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	entry, ok := c.entries[k]
+	if !ok || entry.addr != norm || now.Sub(entry.createdAt) > recentRespTTL {
+		return nil, false
+	}
+	return entry.chunks, true
+}
+
+func (c *recentRespCache) prune(now time.Time) {
+	c.mu.Lock()
+	c.pruneLocked(now)
+	c.mu.Unlock()
+}
+
+func (c *recentRespCache) pruneLocked(now time.Time) {
+	cutoff := now.Add(-recentRespTTL)
+	for k, ev := range c.entries {
+		if ev.createdAt.Before(cutoff) {
+			delete(c.entries, k)
 		}
 	}
 }
