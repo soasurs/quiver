@@ -24,6 +24,7 @@ type probeSample struct {
 type probeTracker struct {
 	mu           sync.Mutex
 	peerID       uint8
+	family       string
 	window       time.Duration
 	missLimit    int
 	up           atomic.Bool
@@ -40,7 +41,7 @@ type probeTracker struct {
 	rxBps        uint64
 }
 
-func newProbeTracker(peerID uint8, window time.Duration, missLimit int) *probeTracker {
+func newProbeTracker(peerID uint8, family string, window time.Duration, missLimit int) *probeTracker {
 	if window <= 0 {
 		window = defaultWindowDuration
 	}
@@ -49,6 +50,7 @@ func newProbeTracker(peerID uint8, window time.Duration, missLimit int) *probeTr
 	}
 	return &probeTracker{
 		peerID:     peerID,
+		family:     family,
 		window:     window,
 		missLimit:  missLimit,
 		pending:    make(map[uint32]time.Time),
@@ -171,6 +173,7 @@ func (p *probeTracker) snapshot(now time.Time) control.LinkMetrics {
 	}
 	return control.LinkMetrics{
 		PeerID:   p.peerID,
+		Family:   p.family,
 		Up:       p.up.Load(),
 		RTTP50Ms: p50,
 		RTTP95Ms: p95,

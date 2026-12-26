@@ -33,7 +33,65 @@ const (
 	hsConcurrencyLimit = 8
 	hsAttemptTimeout   = 2 * time.Second
 	hsRetryDelay       = 600 * time.Millisecond
+
+	linkSlotV4 uint8 = 0
+	linkSlotV6 uint8 = 1
 )
+
+type peerLinkKey struct {
+	peerID uint8
+	slot   uint8
+}
+
+type underlaySwitchEvent struct {
+	peerID  uint8
+	oldSlot uint8
+	newSlot uint8
+}
+
+func slotFromAddr(ap netip.AddrPort) uint8 {
+	if ap.IsValid() && ap.Addr().Unmap().Is6() {
+		return linkSlotV6
+	}
+	return linkSlotV4
+}
+
+func slotToFamily(slot uint8) string {
+	if slot == linkSlotV6 {
+		return control.LinkFamilyV6
+	}
+	return control.LinkFamilyV4
+}
+
+func familyToSlot(family string) (uint8, bool) {
+	switch family {
+	case control.LinkFamilyV4:
+		return linkSlotV4, true
+	case control.LinkFamilyV6:
+		return linkSlotV6, true
+	default:
+		return 0, false
+	}
+}
+
+func splitPeerEndpoints(pi control.PeerInfo) (epV4, epV6 string) {
+	if pi.Endpoint != "" {
+		host, _, err := net.SplitHostPort(pi.Endpoint)
+		if err == nil {
+			if addr, parseErr := netip.ParseAddr(host); parseErr == nil && addr.Unmap().Is6() {
+				epV6 = pi.Endpoint
+			} else {
+				epV4 = pi.Endpoint
+			}
+		} else {
+			epV4 = pi.Endpoint
+		}
+	}
+	if pi.EndpointV6 != "" {
+		epV6 = pi.EndpointV6
+	}
+	return epV4, epV6
+}
 
 // Config configures a node's PeerPool.
 type Config struct {
@@ -76,18 +134,19 @@ type PeerPool struct {
 	hsSem       chan struct{}
 	txBufPool   sync.Pool
 
-	fastPeers    [256]atomic.Pointer[aeadSession]
-	fastTrackers [256]atomic.Pointer[probeTracker]
-	rxMap        atomic.Pointer[map[uint32]*aeadSession]
+	fastPeers [256]atomic.Pointer[aeadSession]
+	rxMap     atomic.Pointer[map[uint32]*aeadSession]
 
 	mu              sync.RWMutex
-	sessionsByPeer  map[uint8]*aeadSession
-	prevByPeer      map[uint8]*aeadSession
-	pendingInByPeer map[uint8]*aeadSession
+	sessionsByLink  map[peerLinkKey]*aeadSession
+	prevByLink      map[peerLinkKey]*aeadSession
+	pendingInByLink map[peerLinkKey]*aeadSession
 	sessionsByRX    map[uint32]*aeadSession
-	trackers        map[uint8]*probeTracker
+	trackersByLink  map[peerLinkKey]*probeTracker
 	desired         map[uint8]control.PeerInfo
-	dialers         map[uint8]context.CancelFunc
+	preferredSlot   map[uint8]int8
+	dialers         map[peerLinkKey]context.CancelFunc
+	dialerEndpoints map[peerLinkKey]string
 	pendingOut      map[uint64]*pendingHandshake
 }
 
@@ -148,13 +207,15 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		replayCache:     newInitReplayCache(),
 		recentResps:     newRecentRespCache(),
 		hsSem:           make(chan struct{}, hsConcurrencyLimit),
-		sessionsByPeer:  make(map[uint8]*aeadSession),
-		prevByPeer:      make(map[uint8]*aeadSession),
-		pendingInByPeer: make(map[uint8]*aeadSession),
+		sessionsByLink:  make(map[peerLinkKey]*aeadSession),
+		prevByLink:      make(map[peerLinkKey]*aeadSession),
+		pendingInByLink: make(map[peerLinkKey]*aeadSession),
 		sessionsByRX:    make(map[uint32]*aeadSession),
-		trackers:        make(map[uint8]*probeTracker),
+		trackersByLink:  make(map[peerLinkKey]*probeTracker),
 		desired:         make(map[uint8]control.PeerInfo),
-		dialers:         make(map[uint8]context.CancelFunc),
+		preferredSlot:   make(map[uint8]int8),
+		dialers:         make(map[peerLinkKey]context.CancelFunc),
+		dialerEndpoints: make(map[peerLinkKey]string),
 		pendingOut:      make(map[uint64]*pendingHandshake),
 	}
 	emptyRX := make(map[uint32]*aeadSession)
@@ -184,26 +245,28 @@ func (p *PeerPool) Start() {
 func (p *PeerPool) Close() error {
 	p.cancel()
 	p.mu.Lock()
-	for id, stop := range p.dialers {
+	for k, stop := range p.dialers {
 		stop()
-		delete(p.dialers, id)
+		delete(p.dialers, k)
 	}
-	for id, sess := range p.sessionsByPeer {
+	clear(p.dialerEndpoints)
+	for k, sess := range p.sessionsByLink {
 		sess.closed.Store(true)
-		delete(p.sessionsByPeer, id)
+		delete(p.sessionsByLink, k)
 	}
-	for id, sess := range p.prevByPeer {
+	for k, sess := range p.prevByLink {
 		sess.closed.Store(true)
-		delete(p.prevByPeer, id)
+		delete(p.prevByLink, k)
 	}
-	for id, sess := range p.pendingInByPeer {
+	for k, sess := range p.pendingInByLink {
 		sess.closed.Store(true)
-		delete(p.pendingInByPeer, id)
+		delete(p.pendingInByLink, k)
 	}
 	for id := range p.fastPeers {
 		p.fastPeers[id].Store(nil)
-		p.fastTrackers[id].Store(nil)
 	}
+	clear(p.trackersByLink)
+	clear(p.preferredSlot)
 	clear(p.sessionsByRX)
 	p.publishRXMapLocked()
 	clear(p.pendingOut)
@@ -212,6 +275,75 @@ func (p *PeerPool) Close() error {
 	_ = p.udpConn.Close()
 	p.wg.Wait()
 	return nil
+}
+
+func (p *PeerPool) isPeerUpLocked(peerID uint8) bool {
+	for _, slot := range [2]uint8{linkSlotV4, linkSlotV6} {
+		sess := p.sessionsByLink[peerLinkKey{peerID, slot}]
+		if sess != nil && !sess.closed.Load() && sess.tracker != nil && sess.tracker.isUp() {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PeerPool) recomputeActivePeerLocked(peerID uint8) (ev underlaySwitchEvent, switched bool) {
+	s4 := p.sessionsByLink[peerLinkKey{peerID, linkSlotV4}]
+	if s4 != nil && s4.closed.Load() {
+		s4 = nil
+	}
+	s6 := p.sessionsByLink[peerLinkKey{peerID, linkSlotV6}]
+	if s6 != nil && s6.closed.Load() {
+		s6 = nil
+	}
+	up4 := s4 != nil && s4.tracker != nil && s4.tracker.isUp()
+	up6 := s6 != nil && s6.tracker != nil && s6.tracker.isUp()
+
+	pref, hasPref := p.preferredSlot[peerID]
+	if !hasPref {
+		pref = -1
+	}
+
+	var chosen *aeadSession
+	switch {
+	case up4 && up6:
+		if pref == int8(linkSlotV6) {
+			chosen = s6
+		} else {
+			chosen = s4
+		}
+	case up4:
+		chosen = s4
+	case up6:
+		chosen = s6
+	default:
+		if pref == int8(linkSlotV6) && s6 != nil {
+			chosen = s6
+		} else if s4 != nil {
+			chosen = s4
+		} else {
+			chosen = s6
+		}
+	}
+
+	old := p.fastPeers[peerID].Load()
+	p.fastPeers[peerID].Store(chosen)
+	if old != nil && chosen != nil && old.familySlot != chosen.familySlot {
+		return underlaySwitchEvent{
+			peerID:  peerID,
+			oldSlot: old.familySlot,
+			newSlot: chosen.familySlot,
+		}, true
+	}
+	return ev, false
+}
+
+func (p *PeerPool) logUnderlaySwitch(ev underlaySwitchEvent) {
+	p.logger.Info("peer active underlay switched",
+		"peer", ev.peerID,
+		"old_family", slotToFamily(ev.oldSlot),
+		"new_family", slotToFamily(ev.newSlot),
+	)
 }
 
 func (p *PeerPool) publishRXMapLocked() {
@@ -278,7 +410,7 @@ func (s *BatchSender) Send(items []TxItem) error {
 	return firstErr
 }
 
-// SyncPeers updates the desired peer set and starts/stops outbound dial loops accordingly.
+// SyncPeers updates the desired peer set, active underlay preferences, and per-family dial loops.
 func (p *PeerPool) SyncPeers(peers []control.PeerInfo) {
 	nextDesired := make(map[uint8]control.PeerInfo, len(peers))
 	for _, pi := range peers {
@@ -288,86 +420,163 @@ func (p *PeerPool) SyncPeers(peers []control.PeerInfo) {
 		nextDesired[pi.NodeID] = pi
 	}
 
+	var switches []underlaySwitchEvent
+	rxDirty := false
+
 	p.mu.Lock()
 	p.desired = nextDesired
-	for id := range nextDesired {
-		if _, ok := p.trackers[id]; !ok {
-			tr := newProbeTracker(id, p.cfg.ProbeWindow, p.cfg.MissLimit)
-			p.trackers[id] = tr
-			p.fastTrackers[id].Store(tr)
+
+	for id, pi := range nextDesired {
+		if slot, ok := familyToSlot(pi.ActiveFamily); ok {
+			p.preferredSlot[id] = int8(slot)
+		} else {
+			p.preferredSlot[id] = -1
 		}
 	}
-	for id, stop := range p.dialers {
-		pi, ok := nextDesired[id]
-		if !ok || !pi.Dial || pi.Endpoint == "" {
+
+	// Remove peers no longer in desired set.
+	for k, stop := range p.dialers {
+		if _, ok := nextDesired[k.peerID]; !ok {
 			stop()
-			delete(p.dialers, id)
+			delete(p.dialers, k)
+			delete(p.dialerEndpoints, k)
 		}
 	}
-	for id, sess := range p.sessionsByPeer {
-		if _, ok := nextDesired[id]; !ok {
+	for k, sess := range p.sessionsByLink {
+		if _, ok := nextDesired[k.peerID]; !ok {
 			sess.closed.Store(true)
 			delete(p.sessionsByRX, sess.rxSID)
-			delete(p.sessionsByPeer, id)
-			p.fastPeers[id].Store(nil)
-			if prev := p.prevByPeer[id]; prev != nil {
-				prev.closed.Store(true)
-				delete(p.sessionsByRX, prev.rxSID)
-				delete(p.prevByPeer, id)
-			}
-			if pend := p.pendingInByPeer[id]; pend != nil {
-				pend.closed.Store(true)
-				delete(p.sessionsByRX, pend.rxSID)
-				delete(p.pendingInByPeer, id)
-			}
-			if tr := p.trackers[id]; tr != nil {
-				tr.setConnected(false)
-			}
+			delete(p.sessionsByLink, k)
+			p.fastPeers[k.peerID].Store(nil)
+			rxDirty = true
 		}
 	}
-	for id, pend := range p.pendingInByPeer {
-		if _, ok := nextDesired[id]; !ok {
+	for k, prev := range p.prevByLink {
+		if _, ok := nextDesired[k.peerID]; !ok {
+			prev.closed.Store(true)
+			delete(p.sessionsByRX, prev.rxSID)
+			delete(p.prevByLink, k)
+			rxDirty = true
+		}
+	}
+	for k, pend := range p.pendingInByLink {
+		if _, ok := nextDesired[k.peerID]; !ok {
 			pend.closed.Store(true)
 			delete(p.sessionsByRX, pend.rxSID)
-			delete(p.pendingInByPeer, id)
+			delete(p.pendingInByLink, k)
+			rxDirty = true
 		}
 	}
-	p.publishRXMapLocked()
+	for k := range p.trackersByLink {
+		if _, ok := nextDesired[k.peerID]; !ok {
+			delete(p.trackersByLink, k)
+		}
+	}
+	for id := range p.preferredSlot {
+		if _, ok := nextDesired[id]; !ok {
+			delete(p.preferredSlot, id)
+		}
+	}
+
+	// Reconcile per-family dialers for desired peers.
 	for id, pi := range nextDesired {
-		if !pi.Dial || pi.Endpoint == "" {
-			continue
+		var eps [2]string
+		if pi.Dial {
+			eps[linkSlotV4], eps[linkSlotV6] = splitPeerEndpoints(pi)
 		}
-		if _, running := p.dialers[id]; running {
-			continue
+		for _, slot := range [2]uint8{linkSlotV4, linkSlotV6} {
+			key := peerLinkKey{peerID: id, slot: slot}
+			ep := eps[slot]
+			if !pi.Dial {
+				if stop, running := p.dialers[key]; running {
+					stop()
+					delete(p.dialers, key)
+					delete(p.dialerEndpoints, key)
+				}
+				continue
+			}
+			if ep == "" {
+				if stop, running := p.dialers[key]; running {
+					stop()
+					delete(p.dialers, key)
+					delete(p.dialerEndpoints, key)
+				}
+				if sess := p.sessionsByLink[key]; sess != nil {
+					sess.closed.Store(true)
+					delete(p.sessionsByRX, sess.rxSID)
+					delete(p.sessionsByLink, key)
+					rxDirty = true
+				}
+				if prev := p.prevByLink[key]; prev != nil {
+					prev.closed.Store(true)
+					delete(p.sessionsByRX, prev.rxSID)
+					delete(p.prevByLink, key)
+					rxDirty = true
+				}
+				if pend := p.pendingInByLink[key]; pend != nil {
+					pend.closed.Store(true)
+					delete(p.sessionsByRX, pend.rxSID)
+					delete(p.pendingInByLink, key)
+					rxDirty = true
+				}
+				delete(p.trackersByLink, key)
+				continue
+			}
+			if _, ok := p.trackersByLink[key]; !ok {
+				p.trackersByLink[key] = newProbeTracker(id, slotToFamily(slot), p.cfg.ProbeWindow, p.cfg.MissLimit)
+			}
+			if stop, running := p.dialers[key]; running {
+				if p.dialerEndpoints[key] == ep {
+					continue
+				}
+				stop()
+				delete(p.dialers, key)
+				delete(p.dialerEndpoints, key)
+			}
+			dCtx, dCancel := context.WithCancel(p.ctx)
+			p.dialers[key] = dCancel
+			p.dialerEndpoints[key] = ep
+			peerIDCopy, slotCopy, epCopy := id, slot, ep
+			p.wg.Go(func() {
+				p.dialLoop(dCtx, peerIDCopy, slotCopy, epCopy)
+			})
 		}
-		dCtx, dCancel := context.WithCancel(p.ctx)
-		p.dialers[id] = dCancel
-		peerCopy := pi
-		p.wg.Go(func() {
-			p.dialLoop(dCtx, peerCopy)
-		})
+		if ev, switched := p.recomputeActivePeerLocked(id); switched {
+			switches = append(switches, ev)
+		}
+	}
+	if rxDirty {
+		p.publishRXMapLocked()
 	}
 	p.mu.Unlock()
+
+	for _, ev := range switches {
+		p.logUnderlaySwitch(ev)
+	}
 }
 
 // IsPeerUp reports whether peerID has an active session considered healthy by liveness probes.
 func (p *PeerPool) IsPeerUp(peerID uint8) bool {
 	sess := p.fastPeers[peerID].Load()
-	tr := p.fastTrackers[peerID].Load()
-	if sess == nil || tr == nil {
-		return false
+	return sess != nil && !sess.closed.Load() && sess.tracker != nil && sess.tracker.isUp()
+}
+
+// ActiveFamily returns the currently active underlay address family ("v4" or "v6") for peerID.
+func (p *PeerPool) ActiveFamily(peerID uint8) string {
+	sess := p.fastPeers[peerID].Load()
+	if sess == nil || sess.closed.Load() {
+		return ""
 	}
-	return tr.isUp()
+	return slotToFamily(sess.familySlot)
 }
 
 // ActiveRXSessionID returns the current inbound SessionID for peerID (0 if disconnected).
 func (p *PeerPool) ActiveRXSessionID(peerID uint8) uint32 {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if sess := p.sessionsByPeer[peerID]; sess != nil {
-		return sess.rxSID
+	sess := p.fastPeers[peerID].Load()
+	if sess == nil || sess.closed.Load() {
+		return 0
 	}
-	return 0
+	return sess.rxSID
 }
 
 // SendData encrypts and transmits a pre-encoded Quiver DATA frame over peerID's active AEAD session.
@@ -400,14 +609,28 @@ func (p *PeerPool) sendEncrypted(sess *aeadSession, plaintext []byte) error {
 	return err
 }
 
-// SnapshotMetrics returns current sliding-window metrics for all tracked peers.
+// SnapshotMetrics returns current sliding-window metrics for all tracked peer links.
 func (p *PeerPool) SnapshotMetrics() []control.LinkMetrics {
 	now := time.Now()
 	p.mu.RLock()
-	ids := slices.Sorted(maps.Keys(p.trackers))
-	trackers := make([]*probeTracker, 0, len(ids))
-	for _, id := range ids {
-		trackers = append(trackers, p.trackers[id])
+	keys := slices.SortedFunc(maps.Keys(p.trackersByLink), func(a, b peerLinkKey) int {
+		if a.peerID != b.peerID {
+			if a.peerID < b.peerID {
+				return -1
+			}
+			return 1
+		}
+		if a.slot < b.slot {
+			return -1
+		}
+		if a.slot > b.slot {
+			return 1
+		}
+		return 0
+	})
+	trackers := make([]*probeTracker, 0, len(keys))
+	for _, k := range keys {
+		trackers = append(trackers, p.trackersByLink[k])
 	}
 	p.mu.RUnlock()
 
@@ -476,10 +699,12 @@ func (p *PeerPool) recvLoop() {
 				p.promotePendingInbound(sess, remoteAddr)
 				rxLookup = *p.rxMap.Load()
 			}
-			// Authenticated NAT roaming update.
-			curAddr := sess.remoteAddr.Load()
-			if curAddr == nil || *curAddr != remoteAddr {
-				sess.remoteAddr.Store(new(remoteAddr))
+			// Authenticated NAT roaming update (constrained to the session's address family).
+			if slotFromAddr(remoteAddr) == sess.familySlot {
+				curAddr := sess.remoteAddr.Load()
+				if curAddr == nil || *curAddr != remoteAddr {
+					sess.remoteAddr.Store(new(remoteAddr))
+				}
 			}
 			if sess.tracker != nil {
 				sess.tracker.recordRx(len(plain))
@@ -520,8 +745,17 @@ func (p *PeerPool) recvLoop() {
 					rttMs = 0
 				}
 				if sess.tracker != nil {
-					if flippedUp := sess.tracker.recordReply(seq, time.Now(), rttMs); flippedUp && p.cfg.OnLinkChange != nil {
-						p.cfg.OnLinkChange(sess.peerID, true)
+					if flippedUp := sess.tracker.recordReply(seq, time.Now(), rttMs); flippedUp {
+						p.mu.Lock()
+						ev, switched := p.recomputeActivePeerLocked(sess.peerID)
+						aggUp := p.isPeerUpLocked(sess.peerID)
+						p.mu.Unlock()
+						if switched {
+							p.logUnderlaySwitch(ev)
+						}
+						if p.cfg.OnLinkChange != nil {
+							p.cfg.OnLinkChange(sess.peerID, aggUp)
+						}
 					}
 				}
 			}
@@ -627,121 +861,154 @@ func (p *PeerPool) processInboundResp(remoteAddr netip.AddrPort, hsID uint64, pa
 }
 
 func (p *PeerPool) installInboundSession(sess *aeadSession, remoteAddr netip.AddrPort) {
+	sess.familySlot = slotFromAddr(remoteAddr)
+	key := peerLinkKey{peerID: sess.peerID, slot: sess.familySlot}
+
 	p.mu.Lock()
-	tr, ok := p.trackers[sess.peerID]
+	tr, ok := p.trackersByLink[key]
 	if !ok {
-		tr = newProbeTracker(sess.peerID, p.cfg.ProbeWindow, p.cfg.MissLimit)
-		p.trackers[sess.peerID] = tr
-		p.fastTrackers[sess.peerID].Store(tr)
+		tr = newProbeTracker(sess.peerID, slotToFamily(sess.familySlot), p.cfg.ProbeWindow, p.cfg.MissLimit)
+		p.trackersByLink[key] = tr
 	}
 	sess.tracker = tr
 
-	if p.sessionsByPeer[sess.peerID] == nil {
-		p.sessionsByPeer[sess.peerID] = sess
+	if p.sessionsByLink[key] == nil {
+		p.sessionsByLink[key] = sess
 		p.sessionsByRX[sess.rxSID] = sess
 		p.publishRXMapLocked()
-		p.fastPeers[sess.peerID].Store(sess)
+		ev, switched := p.recomputeActivePeerLocked(sess.peerID)
+		aggUp := p.isPeerUpLocked(sess.peerID)
 		p.mu.Unlock()
 
 		flipped := tr.setConnected(true)
-		p.logger.Info("peer session established", "peer", sess.peerID, "dir", "inbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
+		if flipped {
+			p.mu.Lock()
+			ev, switched = p.recomputeActivePeerLocked(sess.peerID)
+			aggUp = p.isPeerUpLocked(sess.peerID)
+			p.mu.Unlock()
+		}
+		if switched {
+			p.logUnderlaySwitch(ev)
+		}
+		p.logger.Info("peer session established", "peer", sess.peerID, "family", slotToFamily(sess.familySlot), "dir", "inbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
 		if flipped && p.cfg.OnLinkChange != nil {
-			p.cfg.OnLinkChange(sess.peerID, true)
+			p.cfg.OnLinkChange(sess.peerID, aggUp)
 		}
 		return
 	}
 
-	if oldPend := p.pendingInByPeer[sess.peerID]; oldPend != nil {
+	if oldPend := p.pendingInByLink[key]; oldPend != nil {
 		oldPend.closed.Store(true)
 		delete(p.sessionsByRX, oldPend.rxSID)
 	}
 	sess.pendingIn.Store(true)
-	p.pendingInByPeer[sess.peerID] = sess
+	p.pendingInByLink[key] = sess
 	p.sessionsByRX[sess.rxSID] = sess
 	p.publishRXMapLocked()
 	p.mu.Unlock()
 
-	p.logger.Debug("pending inbound session staged", "peer", sess.peerID, "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
+	p.logger.Debug("pending inbound session staged", "peer", sess.peerID, "family", slotToFamily(sess.familySlot), "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
 }
 
 func (p *PeerPool) promotePendingInbound(sess *aeadSession, remoteAddr netip.AddrPort) {
+	key := peerLinkKey{peerID: sess.peerID, slot: sess.familySlot}
+
 	p.mu.Lock()
-	if sess.closed.Load() || p.pendingInByPeer[sess.peerID] != sess {
+	if sess.closed.Load() || p.pendingInByLink[key] != sess {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.pendingInByPeer, sess.peerID)
+	delete(p.pendingInByLink, key)
 	sess.pendingIn.Store(false)
 
-	tr := p.trackers[sess.peerID]
+	tr := p.trackersByLink[key]
 	if tr == nil {
-		tr = newProbeTracker(sess.peerID, p.cfg.ProbeWindow, p.cfg.MissLimit)
-		p.trackers[sess.peerID] = tr
-		p.fastTrackers[sess.peerID].Store(tr)
+		tr = newProbeTracker(sess.peerID, slotToFamily(sess.familySlot), p.cfg.ProbeWindow, p.cfg.MissLimit)
+		p.trackersByLink[key] = tr
 	}
 	sess.tracker = tr
 
-	if oldPrev := p.prevByPeer[sess.peerID]; oldPrev != nil {
+	if oldPrev := p.prevByLink[key]; oldPrev != nil {
 		oldPrev.closed.Store(true)
 		delete(p.sessionsByRX, oldPrev.rxSID)
 	}
-	if cur := p.sessionsByPeer[sess.peerID]; cur != nil && cur != sess {
+	if cur := p.sessionsByLink[key]; cur != nil && cur != sess {
 		cur.demotedAt.Store(time.Now().UnixNano())
-		p.prevByPeer[sess.peerID] = cur
+		p.prevByLink[key] = cur
 	}
-	p.sessionsByPeer[sess.peerID] = sess
+	p.sessionsByLink[key] = sess
 	p.publishRXMapLocked()
-	p.fastPeers[sess.peerID].Store(sess)
 	p.mu.Unlock()
 
 	flipped := tr.setConnected(true)
-	p.logger.Info("peer session established", "peer", sess.peerID, "dir", "inbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
+	p.mu.Lock()
+	ev, switched := p.recomputeActivePeerLocked(sess.peerID)
+	aggUp := p.isPeerUpLocked(sess.peerID)
+	p.mu.Unlock()
+	if switched {
+		p.logUnderlaySwitch(ev)
+	}
+	p.logger.Info("peer session established", "peer", sess.peerID, "family", slotToFamily(sess.familySlot), "dir", "inbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
 	if flipped && p.cfg.OnLinkChange != nil {
-		p.cfg.OnLinkChange(sess.peerID, true)
+		p.cfg.OnLinkChange(sess.peerID, aggUp)
 	}
 }
 
 func (p *PeerPool) installOutboundSession(sess *aeadSession, remoteAddr netip.AddrPort) {
+	key := peerLinkKey{peerID: sess.peerID, slot: sess.familySlot}
+
 	p.mu.Lock()
-	tr, ok := p.trackers[sess.peerID]
+	tr, ok := p.trackersByLink[key]
 	if !ok {
-		tr = newProbeTracker(sess.peerID, p.cfg.ProbeWindow, p.cfg.MissLimit)
-		p.trackers[sess.peerID] = tr
-		p.fastTrackers[sess.peerID].Store(tr)
+		tr = newProbeTracker(sess.peerID, slotToFamily(sess.familySlot), p.cfg.ProbeWindow, p.cfg.MissLimit)
+		p.trackersByLink[key] = tr
 	}
 	sess.tracker = tr
 
-	if oldPrev := p.prevByPeer[sess.peerID]; oldPrev != nil {
+	if oldPrev := p.prevByLink[key]; oldPrev != nil {
 		oldPrev.closed.Store(true)
 		delete(p.sessionsByRX, oldPrev.rxSID)
 	}
-	if cur := p.sessionsByPeer[sess.peerID]; cur != nil {
+	if cur := p.sessionsByLink[key]; cur != nil {
 		cur.demotedAt.Store(time.Now().UnixNano())
-		p.prevByPeer[sess.peerID] = cur
+		p.prevByLink[key] = cur
 	}
-	p.sessionsByPeer[sess.peerID] = sess
+	p.sessionsByLink[key] = sess
 	p.sessionsByRX[sess.rxSID] = sess
 	p.publishRXMapLocked()
-	p.fastPeers[sess.peerID].Store(sess)
 	p.mu.Unlock()
 
 	flipped := tr.setConnected(true)
-	p.logger.Info("peer session established", "peer", sess.peerID, "dir", "outbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
+	p.mu.Lock()
+	ev, switched := p.recomputeActivePeerLocked(sess.peerID)
+	aggUp := p.isPeerUpLocked(sess.peerID)
+	p.mu.Unlock()
+	if switched {
+		p.logUnderlaySwitch(ev)
+	}
+	p.logger.Info("peer session established", "peer", sess.peerID, "family", slotToFamily(sess.familySlot), "dir", "outbound", "remote", remoteAddr.String(), "rx_sid", sess.rxSID)
 	if flipped && p.cfg.OnLinkChange != nil {
-		p.cfg.OnLinkChange(sess.peerID, true)
+		p.cfg.OnLinkChange(sess.peerID, aggUp)
 	}
 }
 
-func (p *PeerPool) dialLoop(ctx context.Context, peer control.PeerInfo) {
+func (p *PeerPool) dialLoop(ctx context.Context, peerID uint8, slot uint8, endpoint string) {
 	backoff := 250 * time.Millisecond
 	const maxBackoff = 10 * time.Second
+	key := peerLinkKey{peerID: peerID, slot: slot}
+	network := "udp4"
+	if slot == linkSlotV6 {
+		network = "udp6"
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		sess := p.fastPeers[peer.NodeID].Load()
-		tr := p.fastTrackers[peer.NodeID].Load()
+		p.mu.RLock()
+		sess := p.sessionsByLink[key]
+		tr := p.trackersByLink[key]
+		p.mu.RUnlock()
 
 		needHandshake := sess == nil || tr == nil || !tr.isUp() ||
 			time.Since(sess.createdAt) >= p.cfg.RekeyInterval ||
@@ -758,9 +1025,9 @@ func (p *PeerPool) dialLoop(ctx context.Context, peer control.PeerInfo) {
 			continue
 		}
 
-		udpAddr, err := net.ResolveUDPAddr("udp", peer.Endpoint)
+		udpAddr, err := net.ResolveUDPAddr(network, endpoint)
 		if err != nil {
-			p.logger.Warn("resolve peer endpoint failed", "peer", peer.NodeID, "endpoint", peer.Endpoint, "err", err)
+			p.logger.Warn("resolve peer endpoint failed", "peer", peerID, "family", slotToFamily(slot), "endpoint", endpoint, "err", err)
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -769,12 +1036,12 @@ func (p *PeerPool) dialLoop(ctx context.Context, peer control.PeerInfo) {
 		}
 		remoteAP := normalizeAddrPort(udpAddr.AddrPort())
 
-		newSess, err := p.performHandshake(ctx, peer.NodeID, remoteAP)
+		newSess, err := p.performHandshake(ctx, peerID, remoteAP)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			p.logger.Debug("handshake peer failed", "peer", peer.NodeID, "endpoint", peer.Endpoint, "err", err)
+			p.logger.Debug("handshake peer failed", "peer", peerID, "family", slotToFamily(slot), "endpoint", endpoint, "err", err)
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -783,6 +1050,7 @@ func (p *PeerPool) dialLoop(ctx context.Context, peer control.PeerInfo) {
 		}
 
 		backoff = 250 * time.Millisecond
+		newSess.familySlot = slot
 		p.installOutboundSession(newSess, remoteAP)
 		// Send an immediate probe so RTT/liveness converges without waiting for the next tick.
 		p.sendProbe(newSess, time.Now())
@@ -833,9 +1101,16 @@ func (p *PeerPool) performHandshake(ctx context.Context, peerID uint8, remoteAP 
 func (p *PeerPool) sendProbe(sess *aeadSession, now time.Time) {
 	seq, flippedDown := sess.tracker.nextProbe(now, p.cfg.ProbeTimeout)
 	if flippedDown {
-		p.logger.Info("peer probe timed out", "peer", sess.peerID)
+		p.mu.Lock()
+		ev, switched := p.recomputeActivePeerLocked(sess.peerID)
+		aggUp := p.isPeerUpLocked(sess.peerID)
+		p.mu.Unlock()
+		p.logger.Info("peer link probe timed out", "peer", sess.peerID, "family", slotToFamily(sess.familySlot), "peer_up", aggUp)
+		if switched {
+			p.logUnderlaySwitch(ev)
+		}
 		if p.cfg.OnLinkChange != nil {
-			p.cfg.OnLinkChange(sess.peerID, false)
+			p.cfg.OnLinkChange(sess.peerID, aggUp)
 		}
 	}
 	var reqBuf [wire.ProbeFrameSize]byte
@@ -855,8 +1130,8 @@ func (p *PeerPool) probeLoop() {
 			return
 		case now := <-ticker.C:
 			p.mu.RLock()
-			list := make([]*aeadSession, 0, len(p.sessionsByPeer))
-			for _, sess := range p.sessionsByPeer {
+			list := make([]*aeadSession, 0, len(p.sessionsByLink))
+			for _, sess := range p.sessionsByLink {
 				list = append(list, sess)
 			}
 			p.mu.RUnlock()
@@ -887,41 +1162,58 @@ func (p *PeerPool) maintenanceLoop() {
 			grace := min(defaultRekeyGrace, max(p.cfg.RekeyInterval, 200*time.Millisecond))
 			idleCutoff := now.Add(-p.cfg.IdleTimeout).UnixNano()
 
-			var dropped []uint8
+			type droppedLink struct {
+				peerID uint8
+				slot   uint8
+				aggUp  bool
+			}
+			var dropped []droppedLink
+			var switches []underlaySwitchEvent
 			rxDirty := false
 			p.mu.Lock()
-			for id, pend := range p.pendingInByPeer {
+			for k, pend := range p.pendingInByLink {
 				if now.Sub(pend.createdAt) >= pendingInTTL {
 					pend.closed.Store(true)
 					delete(p.sessionsByRX, pend.rxSID)
-					delete(p.pendingInByPeer, id)
+					delete(p.pendingInByLink, k)
 					rxDirty = true
 				}
 			}
-			for id, prev := range p.prevByPeer {
-				if p.sessionsByPeer[id] == nil || now.UnixNano()-prev.demotedAt.Load() >= int64(grace) {
+			for k, prev := range p.prevByLink {
+				if p.sessionsByLink[k] == nil || now.UnixNano()-prev.demotedAt.Load() >= int64(grace) {
 					prev.closed.Store(true)
 					delete(p.sessionsByRX, prev.rxSID)
-					delete(p.prevByPeer, id)
+					delete(p.prevByLink, k)
 					rxDirty = true
 				}
 			}
-			for id, cur := range p.sessionsByPeer {
+			for k, cur := range p.sessionsByLink {
 				if cur.lastRxNS.Load() < idleCutoff {
-					pi := p.desired[id]
-					if !pi.Dial {
+					if _, dialing := p.dialers[k]; !dialing {
 						cur.closed.Store(true)
 						delete(p.sessionsByRX, cur.rxSID)
-						delete(p.sessionsByPeer, id)
-						p.fastPeers[id].Store(nil)
+						delete(p.sessionsByLink, k)
 						rxDirty = true
-						if prev := p.prevByPeer[id]; prev != nil {
+						if prev := p.prevByLink[k]; prev != nil {
 							prev.closed.Store(true)
 							delete(p.sessionsByRX, prev.rxSID)
-							delete(p.prevByPeer, id)
+							delete(p.prevByLink, k)
 						}
-						if tr := p.trackers[id]; tr != nil && tr.setConnected(false) {
-							dropped = append(dropped, id)
+						if tr := p.trackersByLink[k]; tr != nil && tr.setConnected(false) {
+							ev, switched := p.recomputeActivePeerLocked(k.peerID)
+							if switched {
+								switches = append(switches, ev)
+							}
+							dropped = append(dropped, droppedLink{
+								peerID: k.peerID,
+								slot:   k.slot,
+								aggUp:  p.isPeerUpLocked(k.peerID),
+							})
+						} else {
+							ev, switched := p.recomputeActivePeerLocked(k.peerID)
+							if switched {
+								switches = append(switches, ev)
+							}
 						}
 					}
 				}
@@ -931,10 +1223,13 @@ func (p *PeerPool) maintenanceLoop() {
 			}
 			p.mu.Unlock()
 
-			for _, id := range dropped {
-				p.logger.Info("peer session expired (idle)", "peer", id)
+			for _, ev := range switches {
+				p.logUnderlaySwitch(ev)
+			}
+			for _, d := range dropped {
+				p.logger.Info("peer session expired (idle)", "peer", d.peerID, "family", slotToFamily(d.slot), "peer_up", d.aggUp)
 				if p.cfg.OnLinkChange != nil {
-					p.cfg.OnLinkChange(id, false)
+					p.cfg.OnLinkChange(d.peerID, d.aggUp)
 				}
 			}
 		}

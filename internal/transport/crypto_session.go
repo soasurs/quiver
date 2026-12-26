@@ -159,6 +159,7 @@ func (w *replayWindow) accept(seq uint64) bool {
 // aeadSession represents one authenticated AES-256-GCM directional session pair.
 type aeadSession struct {
 	peerID     uint8
+	familySlot uint8
 	rxSID      uint32
 	txSID      uint32
 	rxAEAD     cipher.AEAD

@@ -122,9 +122,10 @@ type Server struct {
 	epoch     atomic.Uint64
 	recompute chan struct{}
 
-	mu       sync.RWMutex
-	sessions map[uint8]*agentSession
-	lastFIB  map[uint8][]byte // serialized last FibPush entries per node to avoid redundant pushes
+	mu        sync.RWMutex
+	sessions  map[uint8]*agentSession
+	lastFIB   map[uint8][]byte // serialized last FibPush entries per node to avoid redundant pushes
+	lastPeers map[uint8][]byte // serialized last PeerSync peers per node to avoid redundant pushes
 }
 
 // NewServer initializes the controller listeners without starting background loops.
@@ -191,6 +192,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		recompute: make(chan struct{}, 1),
 		sessions:  make(map[uint8]*agentSession),
 		lastFIB:   make(map[uint8][]byte),
+		lastPeers: make(map[uint8][]byte),
 	}
 	s.epoch.Store(uint64(time.Now().UnixMilli()))
 
@@ -354,6 +356,12 @@ func (s *Server) handleConn(conn *quic.Conn) {
 	s.mu.Unlock()
 
 	peers := s.engine.PeersFor(reg.NodeID)
+	encPeers, _ := json.Marshal(peers)
+	s.mu.Lock()
+	if cur := s.sessions[reg.NodeID]; cur == sess {
+		s.lastPeers[reg.NodeID] = encPeers
+	}
+	s.mu.Unlock()
 	if err := sess.send(control.MsgRegisterResp, control.RegisterResp{
 		Accepted: true,
 		Peers:    peers,
@@ -406,6 +414,7 @@ func (s *Server) removeSession(sess *agentSession) {
 	if cur := s.sessions[sess.nodeID]; cur == sess {
 		delete(s.sessions, sess.nodeID)
 		delete(s.lastFIB, sess.nodeID)
+		delete(s.lastPeers, sess.nodeID)
 	}
 	s.mu.Unlock()
 	_ = sess.conn.CloseWithError(0, "disconnected")
@@ -419,6 +428,12 @@ func (s *Server) broadcastPeers() {
 
 	for _, sess := range list {
 		peers := s.engine.PeersFor(sess.nodeID)
+		enc, err := json.Marshal(peers)
+		s.mu.Lock()
+		if err == nil && s.sessions[sess.nodeID] == sess {
+			s.lastPeers[sess.nodeID] = enc
+		}
+		s.mu.Unlock()
 		_ = sess.send(control.MsgPeerSync, control.PeerSync{Peers: peers})
 	}
 }
@@ -495,6 +510,32 @@ func (s *Server) runRecompute() {
 			s.logger.Warn("fib push failed", "node_id", p.sess.nodeID, "epoch", nextEpoch, "err", err)
 		}
 	}
+
+	// Push PeerSync updates whenever PCE changes active_family (or peer endpoints).
+	type peerPush struct {
+		sess  *agentSession
+		peers []control.PeerInfo
+	}
+	var peerPushes []peerPush
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		peers := s.engine.PeersFor(id)
+		enc, err := json.Marshal(peers)
+		if err != nil {
+			continue
+		}
+		if prev, ok := s.lastPeers[id]; ok && string(prev) == string(enc) {
+			continue
+		}
+		s.lastPeers[id] = enc
+		peerPushes = append(peerPushes, peerPush{sess: sess, peers: peers})
+	}
+	s.mu.Unlock()
+	for _, pp := range peerPushes {
+		if err := pp.sess.send(control.MsgPeerSync, control.PeerSync{Peers: pp.peers}); err != nil {
+			s.logger.Warn("peer sync push failed", "node_id", pp.sess.nodeID, "err", err)
+		}
+	}
 }
 
 func (s *Server) buildHTTPMux() *http.ServeMux {
@@ -540,13 +581,14 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
-			"epoch":         s.epoch.Load(),
-			"online_nodes":  uint8sToInts(onlineIDs),
-			"ack_epochs":    ackMap,
-			"nodes":         s.engine.SnapshotNodes(),
-			"links":         s.engine.SnapshotLinks(),
-			"path_policies": s.engine.SnapshotPathPolicies(),
-			"paths":         paths,
+			"epoch":           s.epoch.Load(),
+			"online_nodes":    uint8sToInts(onlineIDs),
+			"ack_epochs":      ackMap,
+			"nodes":           s.engine.SnapshotNodes(),
+			"links":           s.engine.SnapshotLinks(),
+			"active_families": s.engine.SnapshotActiveFamilies(),
+			"path_policies":   s.engine.SnapshotPathPolicies(),
+			"paths":           paths,
 		})
 	})
 

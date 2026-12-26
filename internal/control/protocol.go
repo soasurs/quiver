@@ -22,6 +22,11 @@ const (
 )
 
 const (
+	LinkFamilyV4 = "v4"
+	LinkFamilyV6 = "v6"
+)
+
+const (
 	MsgRegister     = "register"
 	MsgRegisterResp = "register_resp"
 	MsgPeerSync     = "peer_sync"
@@ -52,13 +57,15 @@ type RegisterReq struct {
 	Version  string   `json:"version,omitempty"`
 }
 
-// PeerInfo instructs an agent about an allowed direct QUIC neighbor.
+// PeerInfo instructs an agent about an allowed direct neighbor (and optional IPv6 underlay).
 type PeerInfo struct {
-	NodeID   uint8  `json:"node_id"`
-	Name     string `json:"name,omitempty"`
-	Role     Role   `json:"role"`
-	Endpoint string `json:"endpoint,omitempty"`
-	Dial     bool   `json:"dial"`
+	NodeID       uint8  `json:"node_id"`
+	Name         string `json:"name,omitempty"`
+	Role         Role   `json:"role"`
+	Endpoint     string `json:"endpoint,omitempty"`
+	EndpointV6   string `json:"endpoint_v6,omitempty"`
+	ActiveFamily string `json:"active_family,omitempty"`
+	Dial         bool   `json:"dial"`
 }
 
 // RegisterResp acknowledges agent registration.
@@ -77,6 +84,7 @@ type PeerSync struct {
 // LinkMetrics summarizes one directed neighbor edge measured over a sliding window.
 type LinkMetrics struct {
 	PeerID   uint8   `json:"peer_id"`
+	Family   string  `json:"family,omitempty"`
 	Up       bool    `json:"up"`
 	RTTP50Ms float64 `json:"rtt_p50_ms"`
 	RTTP95Ms float64 `json:"rtt_p95_ms"`

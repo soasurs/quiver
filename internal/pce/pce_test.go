@@ -655,3 +655,88 @@ func TestBackupPathHysteresis(t *testing.T) {
 		t.Fatalf("expected backup failure to switch back to [102 2], got %v", fe.BackupPath)
 	}
 }
+
+func TestDualStackSelectionAndHysteresis(t *testing.T) {
+	e := NewEngine(DefaultPolicy())
+	e.UpsertNode(NodeSpec{NodeID: 1, Name: "hkg", Role: control.RoleOversea, Endpoint: "1.1.1.1:9444", EndpointV6: "[2001:db8::1]:9444", Prefixes: []string{"10.200.1.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 4, Name: "sin", Role: control.RoleOversea, Endpoint: "4.4.4.4:9444", EndpointV6: "[2001:db8::4]:9444", Prefixes: []string{"10.200.4.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 8, Name: "sjc", Role: control.RoleOversea, Endpoint: "8.8.8.8:9444", EndpointV6: "[2001:db8::8]:9444", Prefixes: []string{"10.200.8.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 101, Name: "relay", Role: control.RoleRelay, Endpoint: "101.101.101.101:9444"}) // v4-only
+
+	e.SetAllowedLinks([]LinkSpec{
+		{Dialer: 1, Listener: 8},
+		{Dialer: 4, Listener: 8},
+		{Dialer: 101, Listener: 1},
+	})
+
+	// 1. PeersFor must only propagate EndpointV6 when both endpoints support IPv6.
+	peers101 := e.PeersFor(101)
+	if len(peers101) != 1 || peers101[0].EndpointV6 != "" {
+		t.Fatalf("expected v4-only relay peer without EndpointV6, got %+v", peers101)
+	}
+	peers1 := e.PeersFor(1)
+	found8 := false
+	for _, p := range peers1 {
+		if p.NodeID == 8 {
+			found8 = true
+			if p.EndpointV6 != "[2001:db8::8]:9444" {
+				t.Fatalf("expected EndpointV6 on dual-stack peer 8, got %+v", p)
+			}
+		}
+	}
+	if !found8 {
+		t.Fatal("missing peer 8 in PeersFor(1)")
+	}
+
+	setDual := func(u, v uint8, fam string, up bool, rtt, loss float64) {
+		e.UpdateLinkReport(u, []control.LinkMetrics{{PeerID: v, Family: fam, Up: up, RTTP50Ms: rtt, LossPct: loss}})
+		e.UpdateLinkReport(v, []control.LinkMetrics{{PeerID: u, Family: fam, Up: up, RTTP50Ms: rtt, LossPct: loss}})
+	}
+
+	// 1<->8: v6 (148ms) significantly faster than v4 (187ms) -> pick v6.
+	setDual(1, 8, control.LinkFamilyV4, true, 187, 0)
+	setDual(1, 8, control.LinkFamilyV6, true, 148, 0)
+	// 4<->8: v4 (164ms) slightly faster than v6 (169ms) -> pick v4.
+	setDual(4, 8, control.LinkFamilyV4, true, 164, 0)
+	setDual(4, 8, control.LinkFamilyV6, true, 169, 0)
+
+	t0 := time.Unix(9000, 0)
+	e.ComputeAll(t0)
+	fams := e.SnapshotActiveFamilies()
+	if fams["1-8"] != control.LinkFamilyV6 {
+		t.Fatalf("expected 1-8 active family v6, got %q", fams["1-8"])
+	}
+	if fams["4-8"] != control.LinkFamilyV4 {
+		t.Fatalf("expected 4-8 active family v4, got %q", fams["4-8"])
+	}
+
+	// Small jitter on 4<->8 (v6 160ms vs v4 164ms, ~2.4% < 15% hysteresis) must not flap.
+	setDual(4, 8, control.LinkFamilyV6, true, 160, 0)
+	e.ComputeAll(t0.Add(120 * time.Second))
+	if got := e.SnapshotActiveFamilies()["4-8"]; got != control.LinkFamilyV4 {
+		t.Fatalf("expected 4-8 to stay on v4 due to hysteresis, got %q", got)
+	}
+
+	// 1<->8 v6 fails -> immediate failover to v4.
+	setDual(1, 8, control.LinkFamilyV6, false, 0, 100)
+	t1 := t0.Add(130 * time.Second)
+	e.ComputeAll(t1)
+	if got := e.SnapshotActiveFamilies()["1-8"]; got != control.LinkFamilyV4 {
+		t.Fatalf("expected immediate failover of 1-8 to v4, got %q", got)
+	}
+
+	// 1<->8 v6 recovers -> stays on v4 during HoldDown (60s) and DegradeConfirm (30s).
+	setDual(1, 8, control.LinkFamilyV6, true, 148, 0)
+	e.ComputeAll(t1.Add(30 * time.Second))
+	if got := e.SnapshotActiveFamilies()["1-8"]; got != control.LinkFamilyV4 {
+		t.Fatalf("expected 1-8 to stay on v4 during hold-down, got %q", got)
+	}
+	e.ComputeAll(t1.Add(61 * time.Second)) // starts degradeSince
+	if got := e.SnapshotActiveFamilies()["1-8"]; got != control.LinkFamilyV4 {
+		t.Fatalf("expected 1-8 to stay on v4 during degrade confirm, got %q", got)
+	}
+	e.ComputeAll(t1.Add(92 * time.Second)) // past DegradeConfirm
+	if got := e.SnapshotActiveFamilies()["1-8"]; got != control.LinkFamilyV6 {
+		t.Fatalf("expected 1-8 to recover back to v6 after hold-down+degrade confirm, got %q", got)
+	}
+}

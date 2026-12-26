@@ -46,6 +46,7 @@ type NodeSpec struct {
 	Name          string       `json:"name"`
 	Role          control.Role `json:"role"`
 	Endpoint      string       `json:"endpoint,omitempty"`
+	EndpointV6    string       `json:"endpoint_v6,omitempty"`
 	Prefixes      []string     `json:"prefixes,omitempty"`
 	QuotaPenalty  float64      `json:"quota_penalty,omitzero"`
 	MaxTransitBps uint64       `json:"max_transit_bps,omitzero"`
@@ -74,11 +75,12 @@ type ActivePath struct {
 }
 
 // LinkSpec defines an allowed underlay adjacency with an explicit dial direction.
-// If Endpoint is empty, the dialer uses the listener node's default Endpoint.
+// If Endpoint/EndpointV6 is empty, the dialer uses the listener node's default endpoint(s).
 type LinkSpec struct {
-	Dialer   uint8  `json:"dialer"`
-	Listener uint8  `json:"listener"`
-	Endpoint string `json:"endpoint,omitempty"`
+	Dialer     uint8  `json:"dialer"`
+	Listener   uint8  `json:"listener"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	EndpointV6 string `json:"endpoint_v6,omitempty"`
 }
 
 // PathPolicyMode controls behavior when a constrained path cannot be satisfied.
@@ -169,6 +171,21 @@ func (p *PathPolicy) UnmarshalJSON(data []byte) error {
 
 type edgeKey struct {
 	from, to uint8
+	family   string
+}
+
+func normFamily(f string) string {
+	if f == control.LinkFamilyV6 {
+		return control.LinkFamilyV6
+	}
+	return control.LinkFamilyV4
+}
+
+type linkFamilyState struct {
+	activeFamily  string
+	switchedAt    time.Time
+	degradeSince  time.Time
+	degradeTarget string
 }
 
 type pairKey struct {
@@ -191,6 +208,7 @@ type Engine struct {
 	allowed      map[pairKey]LinkSpec
 	pathPolicies map[pairKey]PathPolicy
 	links        map[edgeKey]control.LinkMetrics
+	linkFamilies map[pairKey]*linkFamilyState
 	pairs        map[pairKey]*pairState
 	events       []RouteEvent
 }
@@ -222,6 +240,7 @@ func NewEngine(policy Policy) *Engine {
 		allowed:      make(map[pairKey]LinkSpec),
 		pathPolicies: make(map[pairKey]PathPolicy),
 		links:        make(map[edgeKey]control.LinkMetrics),
+		linkFamilies: make(map[pairKey]*linkFamilyState),
 		pairs:        make(map[pairKey]*pairState),
 	}
 }
@@ -410,7 +429,8 @@ func (e *Engine) UpdateLinkReport(fromNode uint8, metrics []control.LinkMetrics)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, m := range metrics {
-		key := edgeKey{from: fromNode, to: m.PeerID}
+		m.Family = normFamily(m.Family)
+		key := edgeKey{from: fromNode, to: m.PeerID, family: m.Family}
 		prev, exists := e.links[key]
 		if !exists || prev.Up != m.Up {
 			changedUp = true
@@ -420,15 +440,25 @@ func (e *Engine) UpdateLinkReport(fromNode uint8, metrics []control.LinkMetrics)
 	return changedUp
 }
 
+func (e *Engine) activeFamilyLocked(pk pairKey) string {
+	if st := e.linkFamilies[pk]; st != nil {
+		return st.activeFamily
+	}
+	return ""
+}
+
 // PeersFor returns the PeerInfo list for nodeID based on explicit LinkSpec dial directions.
 func (e *Engine) PeersFor(nodeID uint8) []control.PeerInfo {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.nodes[nodeID]; !ok {
+	self, ok := e.nodes[nodeID]
+	if !ok {
 		return nil
 	}
 	var peers []control.PeerInfo
 	for _, ls := range e.allowed {
+		pk := makePair(ls.Dialer, ls.Listener)
+		activeFam := e.activeFamilyLocked(pk)
 		switch nodeID {
 		case ls.Dialer:
 			listener, ok := e.nodes[ls.Listener]
@@ -436,12 +466,18 @@ func (e *Engine) PeersFor(nodeID uint8) []control.PeerInfo {
 				continue
 			}
 			ep := cmp.Or(ls.Endpoint, listener.Endpoint)
+			epV6 := ls.EndpointV6
+			if epV6 == "" && self.EndpointV6 != "" && listener.EndpointV6 != "" {
+				epV6 = listener.EndpointV6
+			}
 			peers = append(peers, control.PeerInfo{
-				NodeID:   listener.NodeID,
-				Name:     listener.Name,
-				Role:     listener.Role,
-				Endpoint: ep,
-				Dial:     ep != "",
+				NodeID:       listener.NodeID,
+				Name:         listener.Name,
+				Role:         listener.Role,
+				Endpoint:     ep,
+				EndpointV6:   epV6,
+				ActiveFamily: activeFam,
+				Dial:         ep != "" || epV6 != "",
 			})
 		case ls.Listener:
 			dialer, ok := e.nodes[ls.Dialer]
@@ -449,10 +485,11 @@ func (e *Engine) PeersFor(nodeID uint8) []control.PeerInfo {
 				continue
 			}
 			peers = append(peers, control.PeerInfo{
-				NodeID: dialer.NodeID,
-				Name:   dialer.Name,
-				Role:   dialer.Role,
-				Dial:   false,
+				NodeID:       dialer.NodeID,
+				Name:         dialer.Name,
+				Role:         dialer.Role,
+				ActiveFamily: activeFam,
+				Dial:         false,
 			})
 		}
 	}
@@ -509,9 +546,22 @@ func (e *Engine) SnapshotLinks() []control.LinkReport {
 			if a.PeerID > b.PeerID {
 				return 1
 			}
-			return 0
+			return cmp.Compare(a.Family, b.Family)
 		})
 		out = append(out, control.LinkReport{NodeID: id, Links: ls})
+	}
+	return out
+}
+
+// SnapshotActiveFamilies returns the selected underlay address family per node pair ("a-b": "v4"|"v6").
+func (e *Engine) SnapshotActiveFamilies() map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]string, len(e.linkFamilies))
+	for pk, st := range e.linkFamilies {
+		if st.activeFamily != "" {
+			out[fmt.Sprintf("%d-%d", pk.a, pk.b)] = st.activeFamily
+		}
 	}
 	return out
 }
@@ -570,20 +620,19 @@ func (e *Engine) recordEventLocked(ev RouteEvent) {
 	}
 }
 
-// linkStatsLocked returns merged bidirectional link state between u and v using OR-logic for failures.
-func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (rtt, loss float64, loadUtil float64, ok bool) {
+func (e *Engine) evalFamilyLinkLocked(u, v uint8, family string, enforceMaxLoss bool) (rtt, loss, loadUtil, cost float64, ok bool) {
 	if len(e.allowed) > 0 {
 		if _, exists := e.allowed[makePair(u, v)]; !exists {
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
 	}
-	uv, hasUV := e.links[edgeKey{u, v}]
-	vu, hasVU := e.links[edgeKey{v, u}]
+	uv, hasUV := e.links[edgeKey{u, v, family}]
+	vu, hasVU := e.links[edgeKey{v, u, family}]
 	if !hasUV && !hasVU {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	if (hasUV && !uv.Up) || (hasVU && !vu.Up) {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	if hasUV {
 		rtt = max(rtt, uv.RTTP50Ms)
@@ -594,7 +643,7 @@ func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (rtt, loss flo
 		loss = max(loss, vu.LossPct)
 	}
 	if enforceMaxLoss && loss > e.policy.MaxLossPct {
-		return rtt, loss, 0, false
+		return rtt, loss, 0, 0, false
 	}
 	var peakBps uint64
 	if hasUV {
@@ -615,7 +664,162 @@ func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (rtt, loss flo
 	if capBps > 0 && peakBps > 0 {
 		loadUtil = min(1.0, float64(peakBps)/float64(capBps))
 	}
-	return rtt, loss, loadUtil, true
+	cost = rtt + e.policy.LossWeight*loss + e.policy.LoadWeight*loadUtil
+	if cost < 0.01 {
+		cost = 0.01
+	}
+	return rtt, loss, loadUtil, cost, true
+}
+
+func (e *Engine) recomputeLinkFamiliesLocked(now time.Time) []RouteEvent {
+	pairSet := make(map[pairKey]struct{}, len(e.allowed)+len(e.links))
+	for pk := range e.allowed {
+		pairSet[pk] = struct{}{}
+	}
+	for ek := range e.links {
+		if ek.from != ek.to {
+			pairSet[makePair(ek.from, ek.to)] = struct{}{}
+		}
+	}
+	pairs := slices.SortedFunc(maps.Keys(pairSet), func(x, y pairKey) int {
+		if x.a != y.a {
+			return cmp.Compare(x.a, y.a)
+		}
+		return cmp.Compare(x.b, y.b)
+	})
+
+	familyHysteresis := min(e.policy.HysteresisRatio, 0.15)
+	var events []RouteEvent
+
+	for _, pk := range pairs {
+		pickBest := func(enforceMaxLoss bool) (string, float64, bool) {
+			_, _, _, c4, ok4 := e.evalFamilyLinkLocked(pk.a, pk.b, control.LinkFamilyV4, enforceMaxLoss)
+			_, _, _, c6, ok6 := e.evalFamilyLinkLocked(pk.a, pk.b, control.LinkFamilyV6, enforceMaxLoss)
+			switch {
+			case ok4 && ok6:
+				if c6 < c4 {
+					return control.LinkFamilyV6, c6, true
+				}
+				return control.LinkFamilyV4, c4, true
+			case ok4:
+				return control.LinkFamilyV4, c4, true
+			case ok6:
+				return control.LinkFamilyV6, c6, true
+			default:
+				return "", 0, false
+			}
+		}
+
+		relaxedLoss := false
+		candFam, candCost, ok := pickBest(true)
+		if !ok {
+			relaxedLoss = true
+			candFam, candCost, ok = pickBest(false)
+		}
+		if !ok {
+			continue
+		}
+
+		st := e.linkFamilies[pk]
+		if st == nil {
+			st = &linkFamilyState{}
+			e.linkFamilies[pk] = st
+		}
+
+		if st.activeFamily == "" {
+			st.activeFamily = candFam
+			st.switchedAt = now
+			st.degradeSince = time.Time{}
+			st.degradeTarget = ""
+			continue
+		}
+
+		_, _, _, curCost, curOK := e.evalFamilyLinkLocked(pk.a, pk.b, st.activeFamily, !relaxedLoss)
+		if !curOK {
+			oldFam := st.activeFamily
+			st.activeFamily = candFam
+			st.switchedAt = now
+			st.degradeSince = time.Time{}
+			st.degradeTarget = ""
+			ev := RouteEvent{
+				Timestamp: now,
+				SrcNode:   pk.a,
+				DstNode:   pk.b,
+				Reason:    fmt.Sprintf("underlay failed, switched (%s -> %s)", oldFam, candFam),
+			}
+			e.recordEventLocked(ev)
+			events = append(events, ev)
+			continue
+		}
+
+		if candFam == st.activeFamily {
+			st.degradeSince = time.Time{}
+			st.degradeTarget = ""
+			continue
+		}
+		if !st.switchedAt.IsZero() && now.Sub(st.switchedAt) < e.policy.HoldDown {
+			continue
+		}
+		if candCost <= curCost*(1.0-familyHysteresis) {
+			if st.degradeTarget != candFam {
+				st.degradeSince = now
+				st.degradeTarget = candFam
+			} else if now.Sub(st.degradeSince) >= e.policy.DegradeConfirm {
+				oldFam := st.activeFamily
+				st.activeFamily = candFam
+				st.switchedAt = now
+				st.degradeSince = time.Time{}
+				st.degradeTarget = ""
+				ev := RouteEvent{
+					Timestamp: now,
+					SrcNode:   pk.a,
+					DstNode:   pk.b,
+					Reason:    fmt.Sprintf("underlay switched (%s -> %s, %.1f -> %.1f)", oldFam, candFam, curCost, candCost),
+				}
+				e.recordEventLocked(ev)
+				events = append(events, ev)
+			}
+		} else {
+			st.degradeSince = time.Time{}
+			st.degradeTarget = ""
+		}
+	}
+	return events
+}
+
+// linkStatsLocked returns merged bidirectional link state between u and v using the selected family
+// (or falling back to the alternate family if the selected one is down).
+func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (rtt, loss float64, loadUtil float64, ok bool) {
+	pk := makePair(u, v)
+	if active := e.activeFamilyLocked(pk); active != "" {
+		if rtt, loss, loadUtil, _, ok = e.evalFamilyLinkLocked(u, v, active, enforceMaxLoss); ok {
+			return rtt, loss, loadUtil, true
+		}
+		alt := control.LinkFamilyV6
+		if active == control.LinkFamilyV6 {
+			alt = control.LinkFamilyV4
+		}
+		if rtt, loss, loadUtil, _, ok = e.evalFamilyLinkLocked(u, v, alt, enforceMaxLoss); ok {
+			return rtt, loss, loadUtil, true
+		}
+		return 0, 0, 0, false
+	}
+
+	r4, l4, u4, c4, ok4 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV4, enforceMaxLoss)
+	r6, l6, u6, c6, ok6 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV6, enforceMaxLoss)
+	switch {
+	case ok4 && ok6:
+		if c6 < c4 {
+			return r6, l6, u6, true
+		}
+		return r4, l4, u4, true
+	case ok4:
+		return r4, l4, u4, true
+	case ok6:
+		return r6, l6, u6, true
+	default:
+		return 0, 0, 0, false
+	}
 }
 
 func (e *Engine) transitAllowedLocked(src, dst, mid *NodeSpec, allowRelayForDomestic, allowStandby bool) bool {
@@ -970,7 +1174,7 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 	for _, id := range edgeIDs {
 		fibs[id] = nil
 	}
-	var newEvents []RouteEvent
+	newEvents := e.recomputeLinkFamiliesLocked(now)
 
 	for i := range len(edgeIDs) {
 		for j := i + 1; j < len(edgeIDs); j++ {
