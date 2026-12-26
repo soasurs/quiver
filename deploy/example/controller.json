@@ -1,0 +1,41 @@
+{
+  "listen_addr": "0.0.0.0:9443",
+  "http_addr": "127.0.0.1:9090",
+  "ca_path": "/etc/quiver/ca.pem",
+  "cert_path": "/etc/quiver/controller.pem",
+  "key_path": "/etc/quiver/controller.key",
+  "warmup_sec": 15,
+  "policy": {
+    "loss_weight": 50.0,
+    "max_loss_pct": 10.0,
+    "load_weight": 20.0,
+    "hysteresis_ratio": 0.3,
+    "degrade_confirm_sec": 30,
+    "hold_down_sec": 60
+  },
+  "nodes": [
+    { "node_id": 1, "name": "edge-a1", "role": "oversea", "endpoint": "203.0.113.11:9444", "prefixes": ["10.200.1.0/24", "fd20:200:1::/48"] },
+    { "node_id": 2, "name": "edge-a2", "role": "oversea", "endpoint": "203.0.113.12:9444", "prefixes": ["10.200.2.0/24", "fd20:200:2::/48"], "max_transit_bps": 30000000 },
+    { "node_id": 3, "name": "edge-a3", "role": "oversea", "endpoint": "203.0.113.13:9444", "prefixes": ["10.200.3.0/24", "fd20:200:3::/48"] },
+    { "node_id": 11, "name": "edge-b1", "role": "domestic", "prefixes": ["10.200.11.0/24", "fd20:200:11::/48"] },
+    { "node_id": 12, "name": "edge-b2", "role": "domestic", "prefixes": ["10.200.12.0/24", "fd20:200:12::/48"], "no_transit": true },
+    { "node_id": 101, "name": "relay-1", "role": "relay", "endpoint": "198.51.100.101:9444" },
+    { "node_id": 102, "name": "relay-2", "role": "relay", "endpoint": "198.51.100.102:9444", "standby": true }
+  ],
+  "allowed_links": [
+    { "dialer": 1, "listener": 2 },
+    { "dialer": 1, "listener": 3 },
+    { "dialer": 2, "listener": 3 },
+    { "dialer": 11, "listener": 12, "endpoint": "10.10.0.12:9444" },
+    { "dialer": 11, "listener": 101 },
+    { "dialer": 12, "listener": 101 },
+    { "dialer": 11, "listener": 102 },
+    { "dialer": 12, "listener": 102 },
+    { "dialer": 101, "listener": 1 },
+    { "dialer": 101, "listener": 2 },
+    { "dialer": 101, "listener": 3 },
+    { "dialer": 102, "listener": 1 },
+    { "dialer": 102, "listener": 2 },
+    { "dialer": 102, "listener": 3 }
+  ]
+}

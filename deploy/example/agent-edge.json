@@ -1,0 +1,35 @@
+{
+  "node_id": 11,
+  "name": "edge-b1",
+  "role": "domestic",
+  "listen_addr": "0.0.0.0:9444",
+  "prefixes": ["10.200.11.0/24", "fd20:200:11::/48"],
+  "controller_addrs": [
+    "198.51.100.101:9443",
+    "198.51.100.102:9443",
+    "203.0.113.12:9443"
+  ],
+  "controller_dns": "controller.quiver.internal",
+  "ca_path": "/etc/quiver/ca.pem",
+  "cert_path": "/etc/quiver/edge-b1.pem",
+  "key_path": "/etc/quiver/edge-b1.key",
+  "fib_cache_path": "/var/lib/quiver/fib_cache.json",
+  "report_interval_sec": 5,
+  "probe_interval_ms": 500,
+  "tun": {
+    "enabled": true,
+    "name": "qv0",
+    "mtu": 1300,
+    "addresses": ["10.200.11.1/24", "fd20:200:11::1/64"],
+    "routes": ["10.200.0.0/16", "fd20:200::/32"]
+  },
+  "port_forwards": [
+    {
+      "name": "app-forward",
+      "listen": ":18080",
+      "target": "10.200.2.1:8080",
+      "proto": "tcp+udp",
+      "idle_timeout_sec": 300
+    }
+  ]
+}

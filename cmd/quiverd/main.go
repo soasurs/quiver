@@ -1,0 +1,68 @@
+package main
+
+import (
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/soasurs/quiver/internal/agent"
+	"github.com/soasurs/quiver/internal/pki"
+)
+
+func main() {
+	cfgPath := flag.String("config", "/etc/quiver/agent.json", "Path to quiverd configuration JSON")
+	flag.Parse()
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := agent.LoadConfig(*cfgPath)
+	if err != nil {
+		logger.Error("load config failed", "path", *cfgPath, "err", err)
+		os.Exit(1)
+	}
+	caPEM, err := os.ReadFile(cfg.CAPath)
+	if err != nil {
+		logger.Error("read CA failed", "path", cfg.CAPath, "err", err)
+		os.Exit(1)
+	}
+	certPEM, keyPEM, err := pki.LoadPEM(cfg.CertPath, cfg.KeyPath)
+	if err != nil {
+		logger.Error("read node cert/key failed", "err", err)
+		os.Exit(1)
+	}
+
+	ag, err := agent.New(agent.Options{
+		Config:  cfg,
+		CAPEM:   caPEM,
+		CertPEM: certPEM,
+		KeyPEM:  keyPEM,
+		Logger:  logger,
+	})
+	if err != nil {
+		logger.Error("init agent failed", "err", err)
+		os.Exit(1)
+	}
+	ag.Start()
+	attrs := []any{
+		"node_id", cfg.NodeID,
+		"name", cfg.Name,
+		"role", cfg.Role,
+		"listen", ag.LocalDataAddr().String(),
+		"tun_enabled", cfg.TUN.Enabled,
+	}
+	if relayAddr := ag.LocalControlRelayAddr(); relayAddr != nil {
+		attrs = append(attrs, "control_relay", relayAddr.String())
+	}
+	if len(cfg.PortForwards) > 0 {
+		attrs = append(attrs, "port_forwards", len(cfg.PortForwards))
+	}
+	logger.Info("quiverd started", attrs...)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sig := <-sigCh
+	logger.Info("shutting down", "signal", sig.String())
+	_ = ag.Close()
+}

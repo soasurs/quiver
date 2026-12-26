@@ -1,0 +1,671 @@
+// Package controller runs Quiver's mTLS QUIC control plane, PCE loop, and HTTP inspection API.
+package controller
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/soasurs/quiver/internal/control"
+	"github.com/soasurs/quiver/internal/pce"
+	"github.com/soasurs/quiver/internal/pki"
+)
+
+// Config defines the controller configuration file schema.
+type Config struct {
+	ListenAddr   string         `json:"listen_addr"`
+	HTTPAddr     string         `json:"http_addr"`
+	CAPath       string         `json:"ca_path"`
+	CertPath     string         `json:"cert_path"`
+	KeyPath      string         `json:"key_path"`
+	WarmupSec    int            `json:"warmup_sec,omitzero"`
+	Policy       PolicyConfig   `json:"policy"`
+	Nodes        []pce.NodeSpec `json:"nodes"`
+	AllowedLinks []pce.LinkSpec `json:"allowed_links"`
+}
+
+// PolicyConfig is the JSON-friendly representation of pce.Policy.
+type PolicyConfig struct {
+	LossWeight         float64 `json:"loss_weight,omitzero"`
+	MaxLossPct         float64 `json:"max_loss_pct,omitzero"`
+	LoadWeight         float64 `json:"load_weight,omitzero"`
+	HysteresisRatio    float64 `json:"hysteresis_ratio,omitzero"`
+	DegradeConfirmSec  int     `json:"degrade_confirm_sec,omitzero"`
+	HoldDownSec        int     `json:"hold_down_sec,omitzero"`
+}
+
+func (pc PolicyConfig) toPCE() pce.Policy {
+	p := pce.DefaultPolicy()
+	if pc.LossWeight > 0 {
+		p.LossWeight = pc.LossWeight
+	}
+	if pc.MaxLossPct > 0 {
+		p.MaxLossPct = pc.MaxLossPct
+	}
+	if pc.LoadWeight > 0 {
+		p.LoadWeight = pc.LoadWeight
+	}
+	if pc.HysteresisRatio > 0 {
+		p.HysteresisRatio = pc.HysteresisRatio
+	}
+	if pc.DegradeConfirmSec > 0 {
+		p.DegradeConfirm = time.Duration(pc.DegradeConfirmSec) * time.Second
+	}
+	if pc.HoldDownSec > 0 {
+		p.HoldDown = time.Duration(pc.HoldDownSec) * time.Second
+	}
+	return p
+}
+
+// ServerOptions supplies in-memory TLS materials and runtime settings.
+type ServerOptions struct {
+	ListenAddr   string
+	HTTPAddr     string
+	CAPEM        []byte
+	CertPEM      []byte
+	KeyPEM       []byte
+	Warmup       time.Duration
+	Policy       pce.Policy
+	Nodes        []pce.NodeSpec
+	AllowedLinks []pce.LinkSpec
+	Logger       *slog.Logger
+}
+
+type agentSession struct {
+	nodeID  uint8
+	stream  *quic.Stream
+	conn    *quic.Conn
+	writeMu sync.Mutex
+	ackEp   atomic.Uint64
+}
+
+func (s *agentSession) send(msgType string, payload any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return control.WriteMessage(s.stream, msgType, payload)
+}
+
+// Server manages connected agents, runs PCE recomputation, and serves the HTTP API.
+type Server struct {
+	opts      ServerOptions
+	logger    *slog.Logger
+	engine    *pce.Engine
+	listener  *quic.Listener
+	udpConn   *net.UDPConn
+	transport *quic.Transport
+	httpSrv   *http.Server
+	httpLn    net.Listener
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	startedAt time.Time
+	epoch     atomic.Uint64
+	recompute chan struct{}
+
+	mu       sync.RWMutex
+	sessions map[uint8]*agentSession
+	lastFIB  map[uint8][]byte // serialized last FibPush entries per node to avoid redundant pushes
+}
+
+// NewServer initializes the controller listeners without starting background loops.
+func NewServer(opts ServerOptions) (*Server, error) {
+	if opts.ListenAddr == "" {
+		opts.ListenAddr = "0.0.0.0:9443"
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	serverTLS, err := pki.LoadServerTLSConfig(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN)
+	if err != nil {
+		return nil, fmt.Errorf("controller: server TLS: %w", err)
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", opts.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("controller: resolve listen addr: %w", err)
+	}
+	udpConn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("controller: listen UDP %s: %w", opts.ListenAddr, err)
+	}
+	tr := &quic.Transport{Conn: udpConn}
+	ln, err := tr.Listen(serverTLS, &quic.Config{
+		KeepAlivePeriod: 10 * time.Second,
+		MaxIdleTimeout:  30 * time.Second,
+	})
+	if err != nil {
+		_ = tr.Close()
+		_ = udpConn.Close()
+		return nil, fmt.Errorf("controller: QUIC listen: %w", err)
+	}
+
+	engine := pce.NewEngine(opts.Policy)
+	for _, n := range opts.Nodes {
+		engine.UpsertNode(n)
+	}
+	if len(opts.AllowedLinks) > 0 {
+		engine.SetAllowedLinks(opts.AllowedLinks)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{
+		opts:      opts,
+		logger:    logger,
+		engine:    engine,
+		listener:  ln,
+		udpConn:   udpConn,
+		transport: tr,
+		ctx:       ctx,
+		cancel:    cancel,
+		startedAt: time.Now(),
+		recompute: make(chan struct{}, 1),
+		sessions:  make(map[uint8]*agentSession),
+		lastFIB:   make(map[uint8][]byte),
+	}
+	s.epoch.Store(uint64(time.Now().UnixMilli()))
+
+	if opts.HTTPAddr != "" {
+		httpLn, err := net.Listen("tcp", opts.HTTPAddr)
+		if err != nil {
+			_ = ln.Close()
+			_ = tr.Close()
+			_ = udpConn.Close()
+			cancel()
+			return nil, fmt.Errorf("controller: HTTP listen %s: %w", opts.HTTPAddr, err)
+		}
+		s.httpLn = httpLn
+		s.httpSrv = &http.Server{
+			Handler:           s.buildHTTPMux(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
+	return s, nil
+}
+
+// ListenAddr returns the bound QUIC UDP address.
+func (s *Server) ListenAddr() net.Addr {
+	return s.udpConn.LocalAddr()
+}
+
+// HTTPAddr returns the bound HTTP API address, or nil if disabled.
+func (s *Server) HTTPAddr() net.Addr {
+	if s.httpLn == nil {
+		return nil
+	}
+	return s.httpLn.Addr()
+}
+
+// Epoch returns the current controller FIB epoch.
+func (s *Server) Epoch() uint64 {
+	return s.epoch.Load()
+}
+
+// Start launches the QUIC accept loop, PCE loop, and optional HTTP API.
+func (s *Server) Start() {
+	s.wg.Go(s.acceptLoop)
+	s.wg.Go(s.pceLoop)
+	if s.httpSrv != nil && s.httpLn != nil {
+		s.wg.Go(func() {
+			if err := s.httpSrv.Serve(s.httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.logger.Error("HTTP server error", "err", err)
+			}
+		})
+	}
+}
+
+// Close gracefully stops the controller and all agent sessions.
+func (s *Server) Close() error {
+	s.cancel()
+	if s.httpSrv != nil {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.httpSrv.Shutdown(shutCtx)
+		shutCancel()
+	}
+	_ = s.listener.Close()
+
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		_ = sess.conn.CloseWithError(0, "controller shutdown")
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+
+	_ = s.transport.Close()
+	_ = s.udpConn.Close()
+	s.wg.Wait()
+	return nil
+}
+
+// SetDrain updates a node's drain flag and triggers immediate PCE recomputation.
+func (s *Server) SetDrain(nodeID uint8, drain bool, reason string) bool {
+	ok := s.engine.SetDrain(nodeID, drain, reason, time.Now())
+	if ok {
+		s.triggerRecompute()
+	}
+	return ok
+}
+
+func (s *Server) triggerRecompute() {
+	select {
+	case s.recompute <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) acceptLoop() {
+	for {
+		conn, err := s.listener.Accept(s.ctx)
+		if err != nil {
+			if s.ctx.Err() != nil {
+				return
+			}
+			s.logger.Warn("control accept error", "err", err)
+			continue
+		}
+		s.wg.Go(func() {
+			s.handleConn(conn)
+		})
+	}
+}
+
+func (s *Server) handleConn(conn *quic.Conn) {
+	stopClose := context.AfterFunc(s.ctx, func() {
+		_ = conn.CloseWithError(0, "controller shutdown")
+	})
+	defer stopClose()
+
+	state := conn.ConnectionState()
+	if len(state.TLS.PeerCertificates) == 0 {
+		_ = conn.CloseWithError(1, "missing client certificate")
+		return
+	}
+	certNodeID, err := pki.ExtractNodeID(state.TLS.PeerCertificates[0])
+	if err != nil {
+		_ = conn.CloseWithError(1, "invalid client certificate SAN")
+		return
+	}
+
+	acceptCtx, acceptCancel := context.WithTimeout(s.ctx, 10*time.Second)
+	stream, err := conn.AcceptStream(acceptCtx)
+	acceptCancel()
+	if err != nil {
+		_ = conn.CloseWithError(1, "no control stream")
+		return
+	}
+
+	env, err := control.ReadEnvelope(stream)
+	if err != nil || env.Type != control.MsgRegister {
+		_ = conn.CloseWithError(1, "expected register")
+		return
+	}
+	reg, err := control.DecodePayload[control.RegisterReq](env)
+	if err != nil {
+		_ = conn.CloseWithError(1, "bad register payload")
+		return
+	}
+	if reg.NodeID != certNodeID {
+		_ = control.WriteMessage(stream, control.MsgRegisterResp, control.RegisterResp{
+			Accepted: false,
+			Reason:   "node_id does not match client certificate SAN",
+		})
+		_ = conn.CloseWithError(1, "node_id mismatch")
+		return
+	}
+
+	s.engine.UpdateNodeRuntime(reg.NodeID, reg.Name, reg.Role, reg.Endpoint, reg.Prefixes)
+	sess := &agentSession{nodeID: reg.NodeID, stream: stream, conn: conn}
+
+	s.mu.Lock()
+	if prev := s.sessions[reg.NodeID]; prev != nil {
+		_ = prev.conn.CloseWithError(0, "replaced")
+	}
+	s.sessions[reg.NodeID] = sess
+	delete(s.lastFIB, reg.NodeID)
+	s.mu.Unlock()
+
+	peers := s.engine.PeersFor(reg.NodeID)
+	if err := sess.send(control.MsgRegisterResp, control.RegisterResp{
+		Accepted: true,
+		Peers:    peers,
+		Epoch:    s.epoch.Load(),
+	}); err != nil {
+		s.removeSession(sess)
+		return
+	}
+	s.logger.Info("agent registered", "node_id", reg.NodeID, "name", reg.Name, "role", reg.Role, "peers", len(peers))
+
+	s.broadcastPeers()
+	s.triggerRecompute()
+
+	defer func() {
+		s.removeSession(sess)
+		s.triggerRecompute()
+	}()
+
+	for {
+		env, err := control.ReadEnvelope(stream)
+		if err != nil {
+			return
+		}
+		switch env.Type {
+		case control.MsgLinkReport:
+			rep, err := control.DecodePayload[control.LinkReport](env)
+			if err != nil {
+				continue
+			}
+			changedUp := s.engine.UpdateLinkReport(reg.NodeID, rep.Links)
+			if changedUp {
+				s.triggerRecompute()
+			}
+		case control.MsgFibAck:
+			ack, err := control.DecodePayload[control.FibAck](env)
+			if err == nil && ack.NodeID == reg.NodeID {
+				sess.ackEp.Store(ack.Epoch)
+			}
+		case control.MsgNodeDrain:
+			nd, err := control.DecodePayload[control.NodeDrain](env)
+			if err == nil {
+				s.SetDrain(nd.NodeID, nd.Drain, nd.Reason)
+			}
+		}
+	}
+}
+
+func (s *Server) removeSession(sess *agentSession) {
+	s.mu.Lock()
+	if cur := s.sessions[sess.nodeID]; cur == sess {
+		delete(s.sessions, sess.nodeID)
+		delete(s.lastFIB, sess.nodeID)
+	}
+	s.mu.Unlock()
+	_ = sess.conn.CloseWithError(0, "disconnected")
+	s.logger.Info("agent disconnected", "node_id", sess.nodeID)
+}
+
+func (s *Server) broadcastPeers() {
+	s.mu.RLock()
+	list := slices.Collect(maps.Values(s.sessions))
+	s.mu.RUnlock()
+
+	for _, sess := range list {
+		peers := s.engine.PeersFor(sess.nodeID)
+		_ = sess.send(control.MsgPeerSync, control.PeerSync{Peers: peers})
+	}
+}
+
+func (s *Server) pceLoop() {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.recompute:
+			s.runRecompute()
+		case <-ticker.C:
+			s.runRecompute()
+		}
+	}
+}
+
+func (s *Server) runRecompute() {
+	if s.opts.Warmup > 0 && time.Since(s.startedAt) < s.opts.Warmup {
+		return
+	}
+	fibs, events := s.engine.ComputeAll(time.Now())
+	for _, ev := range events {
+		s.logger.Info("route switched",
+			"src", ev.SrcNode,
+			"dst", ev.DstNode,
+			"old", formatPath(ev.OldPath),
+			"new", formatPath(ev.NewPath),
+			"reason", ev.Reason,
+		)
+	}
+
+	s.mu.Lock()
+	type pendingPush struct {
+		sess    *agentSession
+		entries []control.FibEntry
+		encoded []byte
+	}
+	var pushes []pendingPush
+	for id, entries := range fibs {
+		sess := s.sessions[id]
+		if sess == nil {
+			continue
+		}
+		if entries == nil {
+			entries = []control.FibEntry{}
+		}
+		enc, err := json.Marshal(entries)
+		if err != nil {
+			continue
+		}
+		if prev, ok := s.lastFIB[id]; ok && string(prev) == string(enc) {
+			continue
+		}
+		pushes = append(pushes, pendingPush{sess: sess, entries: entries, encoded: enc})
+	}
+	var nextEpoch uint64
+	if len(pushes) > 0 {
+		nextEpoch = s.epoch.Add(1)
+		for _, p := range pushes {
+			s.lastFIB[p.sess.nodeID] = p.encoded
+		}
+	}
+	s.mu.Unlock()
+
+	for _, p := range pushes {
+		if err := p.sess.send(control.MsgFibPush, control.FibPush{
+			Epoch:   nextEpoch,
+			Entries: p.entries,
+		}); err != nil {
+			s.logger.Warn("fib push failed", "node_id", p.sess.nodeID, "epoch", nextEpoch, "err", err)
+		}
+	}
+}
+
+func (s *Server) buildHTTPMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		s.mu.RLock()
+		connected := len(s.sessions)
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"epoch":            s.epoch.Load(),
+			"connected_agents": connected,
+		})
+	})
+
+	mux.HandleFunc("GET /api/topology", func(w http.ResponseWriter, _ *http.Request) {
+		s.mu.RLock()
+		onlineIDs := slices.Sorted(maps.Keys(s.sessions))
+		ackMap := make(map[uint8]uint64, len(s.sessions))
+		for id, sess := range s.sessions {
+			ackMap[id] = sess.ackEp.Load()
+		}
+		s.mu.RUnlock()
+
+		type jsonPath struct {
+			SrcNode uint8   `json:"src_node"`
+			DstNode uint8   `json:"dst_node"`
+			Primary []int   `json:"primary,omitempty"`
+			Backup  []int   `json:"backup,omitempty"`
+			Cost    float64 `json:"cost"`
+		}
+		rawPaths := s.engine.SnapshotPaths()
+		paths := make([]jsonPath, 0, len(rawPaths))
+		for _, p := range rawPaths {
+			paths = append(paths, jsonPath{
+				SrcNode: p.SrcNode,
+				DstNode: p.DstNode,
+				Primary: uint8sToInts(p.Primary),
+				Backup:  uint8sToInts(p.Backup),
+				Cost:    p.Cost,
+			})
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"epoch":        s.epoch.Load(),
+			"online_nodes": uint8sToInts(onlineIDs),
+			"ack_epochs":   ackMap,
+			"nodes":        s.engine.SnapshotNodes(),
+			"links":        s.engine.SnapshotLinks(),
+			"paths":        paths,
+		})
+	})
+
+	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, _ *http.Request) {
+		type jsonEvent struct {
+			Timestamp time.Time `json:"timestamp"`
+			SrcNode   uint8     `json:"src_node"`
+			DstNode   uint8     `json:"dst_node"`
+			OldPath   []int     `json:"old_path,omitempty"`
+			NewPath   []int     `json:"new_path,omitempty"`
+			Reason    string    `json:"reason"`
+		}
+		rawEvents := s.engine.SnapshotEvents()
+		events := make([]jsonEvent, 0, len(rawEvents))
+		for _, ev := range rawEvents {
+			events = append(events, jsonEvent{
+				Timestamp: ev.Timestamp,
+				SrcNode:   ev.SrcNode,
+				DstNode:   ev.DstNode,
+				OldPath:   uint8sToInts(ev.OldPath),
+				NewPath:   uint8sToInts(ev.NewPath),
+				Reason:    ev.Reason,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"events": events,
+		})
+	})
+
+	mux.HandleFunc("POST /api/nodes/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
+		idVal, err := strconv.ParseUint(r.PathValue("id"), 10, 8)
+		if err != nil || idVal == 0 || idVal == 255 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid node id"})
+			return
+		}
+		var req struct {
+			Drain  bool   `json:"drain"`
+			Reason string `json:"reason,omitempty"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if !s.SetDrain(uint8(idVal), req.Drain, req.Reason) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "node not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"node_id": idVal,
+			"drain":   req.Drain,
+		})
+	})
+
+	return mux
+}
+
+func uint8sToInts(in []uint8) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	for i, v := range in {
+		out[i] = int(v)
+	}
+	return out
+}
+
+func formatPath(path []uint8) string {
+	if len(path) == 0 {
+		return "[]"
+	}
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, id := range path {
+		if i > 0 {
+			b.WriteString("->")
+		}
+		b.WriteString(strconv.Itoa(int(id)))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v, jsontext.WithIndent("  "))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+// LoadTLSFromConfig reads CA, certificate, and key PEM files from disk.
+func LoadTLSFromConfig(cfg Config) (caPEM, certPEM, keyPEM []byte, err error) {
+	caPEM, err = loadFile(cfg.CAPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	certPEM, keyPEM, err = pki.LoadPEM(cfg.CertPath, cfg.KeyPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return caPEM, certPEM, keyPEM, nil
+}
+
+func loadFile(path string) ([]byte, error) {
+	b, _, err := pki.LoadPEM(path, path)
+	return b, err
+}
+
+// ToServerOptions converts a disk Config and PEM bytes into ServerOptions.
+func (c Config) ToServerOptions(caPEM, certPEM, keyPEM []byte, logger *slog.Logger) ServerOptions {
+	warmup := 15 * time.Second
+	if c.WarmupSec > 0 {
+		warmup = time.Duration(c.WarmupSec) * time.Second
+	}
+	return ServerOptions{
+		ListenAddr:   c.ListenAddr,
+		HTTPAddr:     c.HTTPAddr,
+		CAPEM:        caPEM,
+		CertPEM:      certPEM,
+		KeyPEM:       keyPEM,
+		Warmup:       warmup,
+		Policy:       c.Policy.toPCE(),
+		Nodes:        c.Nodes,
+		AllowedLinks: c.AllowedLinks,
+		Logger:       logger,
+	}
+}
+
+// Ensure tls import unused warning never happens if refactored; verify pki TLS helper stays linked.
+var _ = (*tls.Config)(nil)

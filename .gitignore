@@ -1,0 +1,6 @@
+bin/
+*.db
+*.pem
+*.key
+fib_cache.json
+.DS_Store

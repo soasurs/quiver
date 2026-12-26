@@ -1,0 +1,23 @@
+{
+  "node_id": 101,
+  "name": "relay-1",
+  "role": "relay",
+  "listen_addr": "0.0.0.0:9444",
+  "public_endpoint": "198.51.100.101:9444",
+  "controller_addrs": ["203.0.113.12:9443"],
+  "controller_dns": "controller.quiver.internal",
+  "ca_path": "/etc/quiver/ca.pem",
+  "cert_path": "/etc/quiver/relay-1.pem",
+  "key_path": "/etc/quiver/relay-1.key",
+  "report_interval_sec": 5,
+  "probe_interval_ms": 500,
+  "tun": {
+    "enabled": false
+  },
+  "control_relay": {
+    "enabled": true,
+    "listen_addr": "0.0.0.0:9443",
+    "target_addr": "203.0.113.12:9443",
+    "idle_timeout_sec": 60
+  }
+}
