@@ -1,11 +1,14 @@
 package pce
 
 import (
+	"encoding/json/v2"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/soasurs/quiver/internal/control"
+	"github.com/soasurs/quiver/internal/wire"
 )
 
 func buildSevenNodeEngine() *Engine {
@@ -363,5 +366,233 @@ func TestStandbyNodeStrictBackup(t *testing.T) {
 	}
 	if len(evs) != 3 {
 		t.Fatalf("expected 3 recovery events, got %d", len(evs))
+	}
+}
+
+func TestPathPolicyWaypointAndAvoid(t *testing.T) {
+	// 1. JSON v2 round-trip must encode/decode []uint8 as integer arrays, not base64.
+	raw := `{"src_node":11,"dst_node":3,"via":[101,1],"avoid":[2],"mode":"strict"}`
+	var pp PathPolicy
+	if err := json.Unmarshal([]byte(raw), &pp); err != nil {
+		t.Fatalf("json.Unmarshal PathPolicy: %v", err)
+	}
+	if !slices.Equal(pp.Via, []uint8{101, 1}) || !slices.Equal(pp.Avoid, []uint8{2}) || pp.Mode != PathPolicyStrict {
+		t.Fatalf("unexpected decoded policy: %+v", pp)
+	}
+	enc, err := json.Marshal(pp)
+	if err != nil {
+		t.Fatalf("json.Marshal PathPolicy: %v", err)
+	}
+	if !strings.Contains(string(enc), `"via":[101,1]`) || !strings.Contains(string(enc), `"avoid":[2]`) {
+		t.Fatalf("expected JSON integer arrays, got %s", enc)
+	}
+
+	buildGraph := func() *Engine {
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "edge-a1", Role: control.RoleOversea, Endpoint: "203.0.113.11:9444", Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 2, Name: "edge-a2", Role: control.RoleOversea, Endpoint: "203.0.113.12:9444", Prefixes: []string{"10.200.2.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 3, Name: "edge-a3", Role: control.RoleOversea, Endpoint: "203.0.113.13:9444", Prefixes: []string{"10.200.3.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 11, Name: "edge-b1", Role: control.RoleDomestic, Prefixes: []string{"10.200.11.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 101, Name: "relay-1", Role: control.RoleRelay, Endpoint: "198.51.100.101:9444"})
+		e.UpsertNode(NodeSpec{NodeID: 102, Name: "relay-2", Role: control.RoleRelay, Endpoint: "198.51.100.102:9444", Standby: true})
+
+		e.SetAllowedLinks([]LinkSpec{
+			{Dialer: 1, Listener: 2},
+			{Dialer: 1, Listener: 3},
+			{Dialer: 2, Listener: 3},
+			{Dialer: 11, Listener: 101},
+			{Dialer: 11, Listener: 102},
+			{Dialer: 101, Listener: 1},
+			{Dialer: 101, Listener: 2},
+			{Dialer: 101, Listener: 3},
+			{Dialer: 102, Listener: 1},
+			{Dialer: 102, Listener: 2},
+			{Dialer: 102, Listener: 3},
+		})
+		set := func(u, v uint8, up bool, rtt float64) {
+			e.UpdateLinkReport(u, []control.LinkMetrics{{PeerID: v, Up: up, RTTP50Ms: rtt}})
+			e.UpdateLinkReport(v, []control.LinkMetrics{{PeerID: u, Up: up, RTTP50Ms: rtt}})
+		}
+		set(11, 101, true, 5)
+		set(11, 102, true, 5)
+		set(101, 1, true, 3)
+		set(101, 2, true, 40)
+		set(101, 3, true, 150) // cheaper direct relay->a3 than via a1 (3+180=183)
+		set(102, 1, true, 3)
+		set(102, 2, true, 40)
+		set(102, 3, true, 150)
+		set(1, 2, true, 45)
+		set(1, 3, true, 180)
+		set(2, 3, true, 160)
+		return e
+	}
+
+	// 2 & 3. Prefer waypoint with reverse input (src=11 > dst=3 -> normalized to 3->11 with reversed Via).
+	{
+		e := buildGraph()
+		if err := e.SetPathPolicies([]PathPolicy{
+			{SrcNode: 11, DstNode: 3, Via: []uint8{1}, Mode: PathPolicyPrefer},
+		}); err != nil {
+			t.Fatalf("SetPathPolicies: %v", err)
+		}
+		snap := e.SnapshotPathPolicies()
+		if len(snap) != 1 || snap[0].SrcNode != 3 || snap[0].DstNode != 11 || !slices.Equal(snap[0].Via, []uint8{1}) {
+			t.Fatalf("unexpected normalized policy: %+v", snap)
+		}
+
+		now := time.Unix(4000, 0)
+		fibs, _ := e.ComputeAll(now)
+		fe, ok := findEntry(fibs[11], "10.200.3.0/24")
+		if !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 1, 3}) {
+			t.Fatalf("prefer waypoint healthy 11->3: got %v ok=%v, want [101 1 3]", fe.PrimaryPath, ok)
+		}
+		rev, ok := findEntry(fibs[3], "10.200.11.0/24")
+		if !ok || !slices.Equal(rev.PrimaryPath, []uint8{1, 101, 11}) {
+			t.Fatalf("prefer waypoint symmetric 3->11: got %v ok=%v, want [1 101 11]", rev.PrimaryPath, ok)
+		}
+
+		// Waypoint edge-a1 (1) fails -> prefer mode falls back to [101, 3] without touching standby 102.
+		e.UpdateLinkReport(101, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		e.UpdateLinkReport(102, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 3, Up: false}})
+		e.UpdateLinkReport(3, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		now = now.Add(5 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[11], "10.200.3.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 3}) {
+			t.Fatalf("prefer fallback when waypoint down: got %v ok=%v, want [101 3]", fe.PrimaryPath, ok)
+		}
+
+		// Waypoint recovers -> stays on [101, 3] during HoldDown/DegradeConfirm, then switches back to [101, 1, 3].
+		e.UpdateLinkReport(101, []control.LinkMetrics{{PeerID: 1, Up: true, RTTP50Ms: 3}})
+		e.UpdateLinkReport(102, []control.LinkMetrics{{PeerID: 1, Up: true, RTTP50Ms: 3}})
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 3, Up: true, RTTP50Ms: 180}})
+		e.UpdateLinkReport(3, []control.LinkMetrics{{PeerID: 1, Up: true, RTTP50Ms: 180}})
+		now = now.Add(61 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, _ := findEntry(fibs[11], "10.200.3.0/24"); !slices.Equal(fe.PrimaryPath, []uint8{101, 3}) {
+			t.Fatalf("expected hold/confirm before returning to waypoint, got %v", fe.PrimaryPath)
+		}
+		now = now.Add(31 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, _ := findEntry(fibs[11], "10.200.3.0/24"); !slices.Equal(fe.PrimaryPath, []uint8{101, 1, 3}) {
+			t.Fatalf("expected recovery back to waypoint [101 1 3], got %v", fe.PrimaryPath)
+		}
+	}
+
+	// 4. Strict waypoint: backup stays policy-compliant, standby used if needed, drop if waypoint down.
+	{
+		e := buildGraph()
+		if err := e.SetPathPolicies([]PathPolicy{
+			{SrcNode: 11, DstNode: 3, Via: []uint8{1}, Mode: PathPolicyStrict},
+		}); err != nil {
+			t.Fatalf("SetPathPolicies: %v", err)
+		}
+		now := time.Unix(5000, 0)
+		fibs, _ := e.ComputeAll(now)
+		fe, ok := findEntry(fibs[11], "10.200.3.0/24")
+		if !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 1, 3}) || !slices.Equal(fe.BackupPath, []uint8{102, 1, 3}) {
+			t.Fatalf("strict healthy 11->3: got primary=%v backup=%v ok=%v", fe.PrimaryPath, fe.BackupPath, ok)
+		}
+
+		// Break 101<->1 while 101<->2 and 2<->1 are up: strict stays off standby using 4-hop [101, 2, 1, 3].
+		e.UpdateLinkReport(101, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 101, Up: false}})
+		now = now.Add(5 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[11], "10.200.3.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 2, 1, 3}) {
+			t.Fatalf("strict 101<->1 down must keep non-standby compliant [101 2 1 3], got %v ok=%v", fe.PrimaryPath, ok)
+		}
+
+		// Also break 101<->2 so no non-standby compliant path exists: strict MUST move to standby [102, 1, 3], NOT [101, 3].
+		e.UpdateLinkReport(101, []control.LinkMetrics{{PeerID: 2, Up: false}})
+		e.UpdateLinkReport(2, []control.LinkMetrics{{PeerID: 101, Up: false}})
+		now = now.Add(5 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[11], "10.200.3.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{102, 1, 3}) {
+			t.Fatalf("strict with no non-standby path via 1 must use standby [102 1 3], got %v ok=%v", fe.PrimaryPath, ok)
+		}
+
+		// Isolate waypoint 1 from 3 (break both 1<->3 and 1<->2): strict MUST drop route (Invalidation Drop).
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 3, Up: false}, {PeerID: 2, Up: false}})
+		e.UpdateLinkReport(3, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		e.UpdateLinkReport(2, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		now = now.Add(5 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if _, ok := findEntry(fibs[11], "10.200.3.0/24"); ok {
+			t.Fatalf("strict waypoint unreachable must drop route 11->3")
+		}
+	}
+
+	// 5. Avoid: strict drops when only avoided detour remains; prefer falls back to avoided detour.
+	{
+		e := buildGraph()
+		if err := e.SetPathPolicies([]PathPolicy{
+			{SrcNode: 1, DstNode: 3, Avoid: []uint8{2}, Mode: PathPolicyStrict},
+		}); err != nil {
+			t.Fatalf("SetPathPolicies strict avoid: %v", err)
+		}
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 3, Up: false}})
+		e.UpdateLinkReport(3, []control.LinkMetrics{{PeerID: 1, Up: false}})
+		now := time.Unix(6000, 0)
+		fibs, _ := e.ComputeAll(now)
+		if _, ok := findEntry(fibs[1], "10.200.3.0/24"); ok {
+			t.Fatalf("strict avoid [2] must drop 1->3 when only [2 3] remains")
+		}
+
+		if err := e.SetPathPolicies([]PathPolicy{
+			{SrcNode: 1, DstNode: 3, Avoid: []uint8{2}, Mode: PathPolicyPrefer},
+		}); err != nil {
+			t.Fatalf("SetPathPolicies prefer avoid: %v", err)
+		}
+		fibs, _ = e.ComputeAll(now.Add(1 * time.Second))
+		if fe, ok := findEntry(fibs[1], "10.200.3.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{2, 3}) {
+			t.Fatalf("prefer avoid [2] should fall back to [2 3], got %v ok=%v", fe.PrimaryPath, ok)
+		}
+	}
+
+	// 6. Validation errors.
+	{
+		e := buildGraph()
+		invalidCases := []struct {
+			name string
+			pp   []PathPolicy
+		}{
+			{"too many waypoints", []PathPolicy{{SrcNode: 11, DstNode: 3, Via: []uint8{101, 1, 2, 102}}}},
+			{"via overlaps avoid", []PathPolicy{{SrcNode: 11, DstNode: 3, Via: []uint8{1}, Avoid: []uint8{1}}}},
+			{"src in via", []PathPolicy{{SrcNode: 11, DstNode: 3, Via: []uint8{11}}}},
+			{"duplicate pair", []PathPolicy{{SrcNode: 11, DstNode: 3, Via: []uint8{1}}, {SrcNode: 3, DstNode: 11, Avoid: []uint8{2}}}},
+			{"invalid mode", []PathPolicy{{SrcNode: 11, DstNode: 3, Mode: "bogus"}}},
+		}
+		for _, tc := range invalidCases {
+			if err := e.SetPathPolicies(tc.pp); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		}
+	}
+
+	// 7. MaxHops bound: 5-node linear chain (4 hops allowed, 5th hop rejected).
+	{
+		e := NewEngine(DefaultPolicy())
+		for i := uint8(1); i <= 6; i++ {
+			e.UpsertNode(NodeSpec{NodeID: i, Name: "n", Role: control.RoleOversea, Prefixes: []string{"10.200." + string('0'+i) + ".0/24"}})
+		}
+		e.SetAllowedLinks([]LinkSpec{
+			{Dialer: 1, Listener: 2},
+			{Dialer: 2, Listener: 3},
+			{Dialer: 3, Listener: 4},
+			{Dialer: 4, Listener: 5},
+			{Dialer: 5, Listener: 6},
+		})
+		for i := uint8(1); i < 6; i++ {
+			e.UpdateLinkReport(i, []control.LinkMetrics{{PeerID: i + 1, Up: true, RTTP50Ms: 5}})
+			e.UpdateLinkReport(i+1, []control.LinkMetrics{{PeerID: i, Up: true, RTTP50Ms: 5}})
+		}
+		fibs, _ := e.ComputeAll(time.Unix(7000, 0))
+		if fe, ok := findEntry(fibs[1], "10.200.5.0/24"); !ok || len(fe.PrimaryPath) != wire.MaxHops {
+			t.Fatalf("expected 4-hop path 1->5, got %v ok=%v", fe.PrimaryPath, ok)
+		}
+		if _, ok := findEntry(fibs[1], "10.200.6.0/24"); ok {
+			t.Fatalf("expected 5-hop path 1->6 to be rejected by MaxHops=%d", wire.MaxHops)
+		}
 	}
 }

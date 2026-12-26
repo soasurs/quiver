@@ -4,6 +4,7 @@ package pce
 
 import (
 	"cmp"
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/soasurs/quiver/internal/control"
+	"github.com/soasurs/quiver/internal/wire"
 )
 
 const MaxEvents = 200
@@ -79,6 +81,92 @@ type LinkSpec struct {
 	Endpoint string `json:"endpoint,omitempty"`
 }
 
+// PathPolicyMode controls behavior when a constrained path cannot be satisfied.
+type PathPolicyMode string
+
+const (
+	PathPolicyPrefer PathPolicyMode = "prefer"
+	PathPolicyStrict PathPolicyMode = "strict"
+)
+
+// PathPolicy specifies symmetric per-pair Waypoint (Via) and Avoidance (Avoid) constraints.
+// When normalized to the canonical pair (a < b), Via is reversed if SrcNode > DstNode.
+type PathPolicy struct {
+	SrcNode uint8          `json:"src_node"`
+	DstNode uint8          `json:"dst_node"`
+	Via     []uint8        `json:"via,omitempty"`
+	Avoid   []uint8        `json:"avoid,omitempty"`
+	Mode    PathPolicyMode `json:"mode,omitempty"`
+}
+
+type wirePathPolicy struct {
+	SrcNode uint8          `json:"src_node"`
+	DstNode uint8          `json:"dst_node"`
+	Via     []int          `json:"via,omitempty"`
+	Avoid   []int          `json:"avoid,omitempty"`
+	Mode    PathPolicyMode `json:"mode,omitempty"`
+}
+
+func uint8sToInts(in []uint8) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	for i, v := range in {
+		out[i] = int(v)
+	}
+	return out
+}
+
+func intsToUint8s(field string, in []int) ([]uint8, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]uint8, len(in))
+	for i, v := range in {
+		if v < 0 || v > 255 {
+			return nil, fmt.Errorf("pce: %s[%d]=%d out of uint8 range (0..255)", field, i, v)
+		}
+		out[i] = uint8(v)
+	}
+	return out, nil
+}
+
+// MarshalJSON encodes Via and Avoid as JSON integer arrays instead of base64 byte strings.
+func (p PathPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(wirePathPolicy{
+		SrcNode: p.SrcNode,
+		DstNode: p.DstNode,
+		Via:     uint8sToInts(p.Via),
+		Avoid:   uint8sToInts(p.Avoid),
+		Mode:    p.Mode,
+	})
+}
+
+// UnmarshalJSON decodes Via and Avoid from JSON integer arrays with uint8 range validation.
+func (p *PathPolicy) UnmarshalJSON(data []byte) error {
+	var w wirePathPolicy
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	via, err := intsToUint8s("via", w.Via)
+	if err != nil {
+		return err
+	}
+	avoid, err := intsToUint8s("avoid", w.Avoid)
+	if err != nil {
+		return err
+	}
+	*p = PathPolicy{
+		SrcNode: w.SrcNode,
+		DstNode: w.DstNode,
+		Via:     via,
+		Avoid:   avoid,
+		Mode:    w.Mode,
+	}
+	return nil
+}
+
 type edgeKey struct {
 	from, to uint8
 }
@@ -97,13 +185,14 @@ type pairState struct {
 
 // Engine holds the global network graph and computes symmetric primary/backup paths.
 type Engine struct {
-	mu      sync.Mutex
-	policy  Policy
-	nodes   map[uint8]*NodeSpec
-	allowed map[pairKey]LinkSpec
-	links   map[edgeKey]control.LinkMetrics
-	pairs   map[pairKey]*pairState
-	events  []RouteEvent
+	mu           sync.Mutex
+	policy       Policy
+	nodes        map[uint8]*NodeSpec
+	allowed      map[pairKey]LinkSpec
+	pathPolicies map[pairKey]PathPolicy
+	links        map[edgeKey]control.LinkMetrics
+	pairs        map[pairKey]*pairState
+	events       []RouteEvent
 }
 
 // NewEngine creates a PCE engine with the supplied policy (zero fields filled with defaults).
@@ -128,11 +217,12 @@ func NewEngine(policy Policy) *Engine {
 		policy.HoldDown = def.HoldDown
 	}
 	return &Engine{
-		policy:  policy,
-		nodes:   make(map[uint8]*NodeSpec),
-		allowed: make(map[pairKey]LinkSpec),
-		links:   make(map[edgeKey]control.LinkMetrics),
-		pairs:   make(map[pairKey]*pairState),
+		policy:       policy,
+		nodes:        make(map[uint8]*NodeSpec),
+		allowed:      make(map[pairKey]LinkSpec),
+		pathPolicies: make(map[pairKey]PathPolicy),
+		links:        make(map[edgeKey]control.LinkMetrics),
+		pairs:        make(map[pairKey]*pairState),
 	}
 }
 
@@ -191,6 +281,99 @@ func (e *Engine) SetAllowedLinks(links []LinkSpec) {
 			e.allowed[makePair(l.Dialer, l.Listener)] = l
 		}
 	}
+}
+
+func validNodeID(id uint8) bool {
+	return id >= 1 && id <= 254
+}
+
+// SetPathPolicies validates and atomically replaces all per-pair Waypoint/Avoid policies.
+func (e *Engine) SetPathPolicies(policies []PathPolicy) error {
+	next := make(map[pairKey]PathPolicy, len(policies))
+	for i, p := range policies {
+		if !validNodeID(p.SrcNode) || !validNodeID(p.DstNode) || p.SrcNode == p.DstNode {
+			return fmt.Errorf("pce: path_policies[%d]: invalid src/dst (%d, %d)", i, p.SrcNode, p.DstNode)
+		}
+		mode := p.Mode
+		if mode == "" {
+			mode = PathPolicyPrefer
+		}
+		if mode != PathPolicyPrefer && mode != PathPolicyStrict {
+			return fmt.Errorf("pce: path_policies[%d]: invalid mode %q", i, p.Mode)
+		}
+		if len(p.Via) > wire.MaxHops-1 {
+			return fmt.Errorf("pce: path_policies[%d]: via exceeds max %d waypoints", i, wire.MaxHops-1)
+		}
+		pk := makePair(p.SrcNode, p.DstNode)
+		if _, dup := next[pk]; dup {
+			return fmt.Errorf("pce: path_policies[%d]: duplicate policy for pair (%d, %d)", i, pk.a, pk.b)
+		}
+
+		viaSet := make(map[uint8]bool, len(p.Via))
+		for _, id := range p.Via {
+			if !validNodeID(id) || id == p.SrcNode || id == p.DstNode {
+				return fmt.Errorf("pce: path_policies[%d]: invalid via node %d", i, id)
+			}
+			if viaSet[id] {
+				return fmt.Errorf("pce: path_policies[%d]: duplicate via node %d", i, id)
+			}
+			viaSet[id] = true
+		}
+
+		avoid := slices.Clone(p.Avoid)
+		for _, id := range avoid {
+			if !validNodeID(id) || id == p.SrcNode || id == p.DstNode {
+				return fmt.Errorf("pce: path_policies[%d]: invalid avoid node %d", i, id)
+			}
+			if viaSet[id] {
+				return fmt.Errorf("pce: path_policies[%d]: node %d cannot appear in both via and avoid", i, id)
+			}
+		}
+		slices.Sort(avoid)
+		avoid = slices.Compact(avoid)
+
+		via := slices.Clone(p.Via)
+		src, dst := p.SrcNode, p.DstNode
+		if src > dst {
+			src, dst = dst, src
+			slices.Reverse(via)
+		}
+		next[pk] = PathPolicy{
+			SrcNode: src,
+			DstNode: dst,
+			Via:     via,
+			Avoid:   avoid,
+			Mode:    mode,
+		}
+	}
+
+	e.mu.Lock()
+	e.pathPolicies = next
+	e.mu.Unlock()
+	return nil
+}
+
+// SnapshotPathPolicies returns copies of all normalized path policies sorted by (SrcNode, DstNode).
+func (e *Engine) SnapshotPathPolicies() []PathPolicy {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]PathPolicy, 0, len(e.pathPolicies))
+	for _, p := range e.pathPolicies {
+		out = append(out, PathPolicy{
+			SrcNode: p.SrcNode,
+			DstNode: p.DstNode,
+			Via:     slices.Clone(p.Via),
+			Avoid:   slices.Clone(p.Avoid),
+			Mode:    p.Mode,
+		})
+	}
+	slices.SortFunc(out, func(a, b PathPolicy) int {
+		if c := cmp.Compare(a.SrcNode, b.SrcNode); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.DstNode, b.DstNode)
+	})
+	return out
 }
 
 // SetDrain marks a node drained or active for graceful maintenance.
@@ -484,7 +667,7 @@ func (e *Engine) edgeCostLocked(u, v, dst uint8, enforceMaxLoss bool) (float64, 
 }
 
 func (e *Engine) evalPathLocked(srcID, dstID uint8, path []uint8, enforceMaxLoss, allowStandby bool) (float64, bool) {
-	if len(path) == 0 || path[len(path)-1] != dstID {
+	if len(path) == 0 || len(path) > wire.MaxHops || path[len(path)-1] != dstID {
 		return 0, false
 	}
 	src := e.nodes[srcID]
@@ -510,73 +693,204 @@ func (e *Engine) evalPathLocked(srcID, dstID uint8, path []uint8, enforceMaxLoss
 	return total, true
 }
 
-func (e *Engine) computeBestPathLocked(a, b uint8, excluded map[uint8]bool, allowRelayOnFirstPass bool) (path []uint8, cost float64, usedStandby bool, relaxedLoss bool, ok bool) {
-	// Tier 1: non-standby, enforce MaxLossPct.
-	path, cost, ok = e.dijkstraLocked(a, b, excluded, allowRelayOnFirstPass, false, true)
-	if !ok && !allowRelayOnFirstPass {
-		path, cost, ok = e.dijkstraLocked(a, b, excluded, true, false, true)
+func mergeExcluded(base map[uint8]bool, avoid []uint8) map[uint8]bool {
+	if len(base) == 0 && len(avoid) == 0 {
+		return nil
 	}
-	if ok {
-		return path, cost, e.pathUsesStandbyLocked(path), false, true
+	out := make(map[uint8]bool, len(base)+len(avoid))
+	maps.Copy(out, base)
+	for _, id := range avoid {
+		out[id] = true
 	}
-
-	// Tier 2: non-standby, relax MaxLossPct so transient loss never spills onto standby nodes.
-	path, cost, ok = e.dijkstraLocked(a, b, excluded, allowRelayOnFirstPass, false, false)
-	if !ok && !allowRelayOnFirstPass {
-		path, cost, ok = e.dijkstraLocked(a, b, excluded, true, false, false)
-	}
-	if ok {
-		return path, cost, e.pathUsesStandbyLocked(path), true, true
-	}
-
-	// Tier 3: allow standby, enforce MaxLossPct.
-	path, cost, ok = e.dijkstraLocked(a, b, excluded, true, true, true)
-	if ok {
-		return path, cost, e.pathUsesStandbyLocked(path), false, true
-	}
-
-	// Tier 4: last resort, allow standby and relax MaxLossPct.
-	path, cost, ok = e.dijkstraLocked(a, b, excluded, true, true, false)
-	if ok {
-		return path, cost, e.pathUsesStandbyLocked(path), true, true
-	}
-	return nil, 0, false, false, false
+	return out
 }
 
-func (e *Engine) dijkstraLocked(srcID, dstID uint8, excluded map[uint8]bool, allowRelayForDomestic, allowStandby, enforceMaxLoss bool) (path []uint8, cost float64, ok bool) {
+func (e *Engine) pathSatisfiesPolicyLocked(path []uint8, pp *PathPolicy) bool {
+	if pp == nil {
+		return true
+	}
+	if len(path) == 0 || len(path) > wire.MaxHops {
+		return false
+	}
+	mids := path[:len(path)-1]
+	viaIdx := 0
+	for _, hop := range mids {
+		if slices.Contains(pp.Avoid, hop) {
+			return false
+		}
+		if viaIdx < len(pp.Via) && hop == pp.Via[viaIdx] {
+			viaIdx++
+		}
+	}
+	return viaIdx == len(pp.Via)
+}
+
+func (e *Engine) computeViaPathLocked(a, b uint8, via []uint8, excluded map[uint8]bool, allowRelayForDomestic, allowStandby, enforceMaxLoss bool) (path []uint8, cost float64, ok bool) {
+	if len(via) == 0 {
+		return e.dijkstraBoundedLocked(a, b, excluded, allowRelayForDomestic, allowStandby, enforceMaxLoss, wire.MaxHops)
+	}
+	nodeA := e.nodes[a]
+	nodeB := e.nodes[b]
+	if nodeA == nil || nodeB == nil {
+		return nil, 0, false
+	}
+	for _, w := range via {
+		if excluded[w] {
+			return nil, 0, false
+		}
+		nodeW := e.nodes[w]
+		if !e.transitAllowedLocked(nodeA, nodeB, nodeW, true, true) {
+			return nil, 0, false
+		}
+	}
+
+	stops := make([]uint8, 0, len(via)+2)
+	stops = append(stops, a)
+	stops = append(stops, via...)
+	stops = append(stops, b)
+
+	visited := map[uint8]bool{a: true}
+	combined := make([]uint8, 0, wire.MaxHops)
+	totalCost := 0.0
+
+	for idx := range len(stops) - 1 {
+		segSrc := stops[idx]
+		segDst := stops[idx+1]
+		remSegs := len(stops) - 2 - idx
+		segMaxHops := wire.MaxHops - len(combined) - remSegs
+		if segMaxHops <= 0 {
+			return nil, 0, false
+		}
+
+		segExcl := make(map[uint8]bool, len(excluded)+len(visited)+remSegs)
+		maps.Copy(segExcl, excluded)
+		for id := range visited {
+			if id != segSrc {
+				segExcl[id] = true
+			}
+		}
+		for _, future := range stops[idx+2:] {
+			segExcl[future] = true
+		}
+
+		segPath, segCost, segOK := e.dijkstraBoundedLocked(segSrc, segDst, segExcl, allowRelayForDomestic, allowStandby, enforceMaxLoss, segMaxHops)
+		if !segOK {
+			return nil, 0, false
+		}
+		combined = append(combined, segPath...)
+		for _, hop := range segPath {
+			visited[hop] = true
+		}
+		totalCost += segCost
+		if segDst != b {
+			if nw := e.nodes[segDst]; nw != nil {
+				totalCost += nw.QuotaPenalty
+			}
+		}
+	}
+	return combined, totalCost, true
+}
+
+func (e *Engine) tryTierLocked(a, b uint8, via []uint8, excluded map[uint8]bool, allowRelayOnFirstPass, allowStandby, enforceMaxLoss bool) (path []uint8, cost float64, ok bool) {
+	path, cost, ok = e.computeViaPathLocked(a, b, via, excluded, allowRelayOnFirstPass, allowStandby, enforceMaxLoss)
+	if !ok && !allowRelayOnFirstPass {
+		path, cost, ok = e.computeViaPathLocked(a, b, via, excluded, true, allowStandby, enforceMaxLoss)
+	}
+	return path, cost, ok
+}
+
+func (e *Engine) computePolicyPathLocked(a, b uint8, pp *PathPolicy, baseExcluded map[uint8]bool, allowRelayOnFirstPass bool) (path []uint8, cost float64, usedStandby bool, relaxedLoss bool, compliant bool, ok bool) {
+	tryCandidateSet := func(allowStandby, enforceMaxLoss bool) ([]uint8, float64, bool, bool) {
+		if pp == nil {
+			p, c, ok := e.tryTierLocked(a, b, nil, baseExcluded, allowRelayOnFirstPass, allowStandby, enforceMaxLoss)
+			return p, c, true, ok
+		}
+		withAvoid := mergeExcluded(baseExcluded, pp.Avoid)
+		if pp.Mode == PathPolicyStrict {
+			p, c, ok := e.tryTierLocked(a, b, pp.Via, withAvoid, allowRelayOnFirstPass, allowStandby, enforceMaxLoss)
+			return p, c, true, ok
+		}
+		// Prefer mode:
+		// 1) satisfy both via and avoid
+		if p, c, ok := e.tryTierLocked(a, b, pp.Via, withAvoid, allowRelayOnFirstPass, allowStandby, enforceMaxLoss); ok {
+			return p, c, true, true
+		}
+		// 2) relax via, keep avoid
+		if len(pp.Via) > 0 && len(pp.Avoid) > 0 {
+			if p, c, ok := e.tryTierLocked(a, b, nil, withAvoid, allowRelayOnFirstPass, allowStandby, enforceMaxLoss); ok {
+				return p, c, false, true
+			}
+		}
+		// 3) relax both via and avoid
+		if p, c, ok := e.tryTierLocked(a, b, nil, baseExcluded, allowRelayOnFirstPass, allowStandby, enforceMaxLoss); ok {
+			return p, c, false, true
+		}
+		return nil, 0, false, false
+	}
+
+	type tier struct {
+		allowStandby   bool
+		enforceMaxLoss bool
+		relaxedLoss    bool
+	}
+	tiers := [...]tier{
+		{allowStandby: false, enforceMaxLoss: true, relaxedLoss: false},
+		{allowStandby: false, enforceMaxLoss: false, relaxedLoss: true},
+		{allowStandby: true, enforceMaxLoss: true, relaxedLoss: false},
+		{allowStandby: true, enforceMaxLoss: false, relaxedLoss: true},
+	}
+	for _, t := range tiers {
+		if p, c, comp, found := tryCandidateSet(t.allowStandby, t.enforceMaxLoss); found {
+			return p, c, e.pathUsesStandbyLocked(p), t.relaxedLoss, comp, true
+		}
+	}
+	return nil, 0, false, false, false, false
+}
+
+type hopState struct {
+	node uint8
+	hops int
+}
+
+func (e *Engine) dijkstraBoundedLocked(srcID, dstID uint8, excluded map[uint8]bool, allowRelayForDomestic, allowStandby, enforceMaxLoss bool, maxHops int) (path []uint8, cost float64, ok bool) {
+	if maxHops <= 0 {
+		return nil, 0, false
+	}
 	src := e.nodes[srcID]
 	dst := e.nodes[dstID]
 	if src == nil || dst == nil || srcID == dstID {
 		return nil, 0, false
 	}
-	dist := map[uint8]float64{srcID: 0}
-	prev := make(map[uint8]uint8)
-	visited := make(map[uint8]bool)
+
+	start := hopState{node: srcID, hops: 0}
+	dist := map[hopState]float64{start: 0}
+	prev := make(map[hopState]hopState)
+	visited := make(map[hopState]bool)
 
 	for {
-		var u uint8
+		var u hopState
 		best := math.Inf(1)
 		found := false
-		for id, d := range dist {
-			if visited[id] {
+		for st, d := range dist {
+			if visited[st] {
 				continue
 			}
-			if d < best {
+			if d < best || (d == best && st.hops < u.hops) {
 				best = d
-				u = id
+				u = st
 				found = true
 			}
 		}
 		if !found {
-			return nil, 0, false
-		}
-		if u == dstID {
 			break
 		}
 		visited[u] = true
+		if u.hops >= maxHops || u.node == dstID {
+			continue
+		}
 
 		for vID, vNode := range e.nodes {
-			if visited[vID] || vID == u {
+			if vID == u.node {
 				continue
 			}
 			if vID != dstID {
@@ -584,24 +898,45 @@ func (e *Engine) dijkstraLocked(srcID, dstID uint8, excluded map[uint8]bool, all
 					continue
 				}
 			}
-			ec, edgeOK := e.edgeCostLocked(u, vID, dstID, enforceMaxLoss)
+			ec, edgeOK := e.edgeCostLocked(u.node, vID, dstID, enforceMaxLoss)
 			if !edgeOK {
 				continue
 			}
+			ns := hopState{node: vID, hops: u.hops + 1}
+			if visited[ns] {
+				continue
+			}
 			nd := best + ec
-			if cur, seen := dist[vID]; !seen || nd < cur {
-				dist[vID] = nd
-				prev[vID] = u
+			if cur, seen := dist[ns]; !seen || nd < cur {
+				dist[ns] = nd
+				prev[ns] = u
 			}
 		}
 	}
 
-	var rev []uint8
-	for cur := dstID; cur != srcID; cur = prev[cur] {
-		rev = append(rev, cur)
+	var bestEnd hopState
+	bestCost := math.Inf(1)
+	foundEnd := false
+	for h := 1; h <= maxHops; h++ {
+		end := hopState{node: dstID, hops: h}
+		if d, exists := dist[end]; exists {
+			if d < bestCost || (d == bestCost && h < bestEnd.hops) {
+				bestCost = d
+				bestEnd = end
+				foundEnd = true
+			}
+		}
+	}
+	if !foundEnd {
+		return nil, 0, false
+	}
+
+	rev := make([]uint8, 0, bestEnd.hops)
+	for cur := bestEnd; cur != start; cur = prev[cur] {
+		rev = append(rev, cur.node)
 	}
 	slices.Reverse(rev)
-	return rev, dist[dstID], true
+	return rev, bestCost, true
 }
 
 func reversePath(srcID uint8, forward []uint8) []uint8 {
@@ -642,7 +977,11 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 			a, b := edgeIDs[i], edgeIDs[j]
 			pk := pairKey{a, b}
 
-			cand, candCost, candStandby, candRelaxedLoss, ok := e.computeBestPathLocked(a, b, nil, false)
+			var pp *PathPolicy
+			if p, exists := e.pathPolicies[pk]; exists {
+				pp = &p
+			}
+			cand, candCost, candStandby, candRelaxedLoss, candCompliant, ok := e.computePolicyPathLocked(a, b, pp, nil, false)
 
 			st := e.pairs[pk]
 			if st == nil {
@@ -665,7 +1004,11 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 				switchReason = fmt.Sprintf("initial path (cost=%.1f)", candCost)
 			default:
 				curUsesStandby := e.pathUsesStandbyLocked(st.primary)
+				curCompliant := e.pathSatisfiesPolicyLocked(st.primary, pp)
 				curCost, curOK := e.evalPathLocked(a, b, st.primary, !candRelaxedLoss, curUsesStandby)
+				if pp != nil && pp.Mode == PathPolicyStrict && !curCompliant {
+					curOK = false
+				}
 				if !curOK {
 					selected = cand
 					switchReason = fmt.Sprintf("primary path failed, switched (cost=%.1f)", candCost)
@@ -676,16 +1019,20 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 					// Hold-down active: suppress non-failure flap.
 				} else {
 					better := (curUsesStandby && !candStandby) ||
-						(curUsesStandby == candStandby && candCost <= curCost*(1.0-e.policy.HysteresisRatio))
+						(curUsesStandby == candStandby && !curCompliant && candCompliant) ||
+						(curUsesStandby == candStandby && curCompliant == candCompliant && candCost <= curCost*(1.0-e.policy.HysteresisRatio))
 					if better {
 						if !slices.Equal(st.degradeTarget, cand) {
 							st.degradeSince = now
 							st.degradeTarget = slices.Clone(cand)
 						} else if now.Sub(st.degradeSince) >= e.policy.DegradeConfirm {
 							selected = cand
-							if curUsesStandby && !candStandby {
+							switch {
+							case curUsesStandby && !candStandby:
 								switchReason = fmt.Sprintf("primary relay recovered from standby (%.1f -> %.1f)", curCost, candCost)
-							} else {
+							case !curCompliant && candCompliant:
+								switchReason = fmt.Sprintf("path policy satisfied (%.1f -> %.1f)", curCost, candCost)
+							default:
 								switchReason = fmt.Sprintf("better path confirmed (%.1f -> %.1f)", curCost, candCost)
 							}
 						}
@@ -718,15 +1065,18 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 			if len(st.primary) > 0 {
 				excluded := make(map[uint8]bool)
 				for _, hop := range st.primary[:len(st.primary)-1] {
+					if pp != nil && pp.Mode == PathPolicyStrict && slices.Contains(pp.Via, hop) {
+						continue
+					}
 					excluded[hop] = true
 				}
 				if len(excluded) > 0 {
 					var bok bool
-					backup, _, _, _, bok = e.computeBestPathLocked(a, b, excluded, true)
-					if !bok && len(excluded) > 1 {
+					backup, _, _, _, _, bok = e.computePolicyPathLocked(a, b, pp, excluded, true)
+					if !bok && len(excluded) > 1 && (pp == nil || pp.Mode != PathPolicyStrict || !slices.Contains(pp.Via, st.primary[0])) {
 						// Fall back to excluding only the first hop.
 						firstOnly := map[uint8]bool{st.primary[0]: true}
-						backup, _, _, _, _ = e.computeBestPathLocked(a, b, firstOnly, true)
+						backup, _, _, _, _, _ = e.computePolicyPathLocked(a, b, pp, firstOnly, true)
 					}
 				}
 			}

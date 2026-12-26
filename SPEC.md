@@ -121,6 +121,11 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
   2. Non-standby nodes, relaxing `max_loss_pct`
   3. Allowing standby nodes, enforcing `max_loss_pct` (only when all non-standby paths are down/drained/unreachable)
   4. Allowing standby nodes, relaxing `max_loss_pct` (last resort)
+- **SR-TE Waypoint & Avoidance (`path_policies`):** Optional per-pair constraints `{src_node, dst_node, via[], avoid[], mode: "prefer" | "strict"}` normalized symmetrically to canonical pair `(a < b)` (reversing `via` when `src_node > dst_node`).
+  - `via` pins ordered intermediate transit waypoints (at most `MaxHops - 1 = 3` waypoints; total path length is strictly bounded to `MaxHops = 4`).
+  - `avoid` excludes specified intermediate nodes for that pair.
+  - `mode: "prefer"` (default) tries `via + avoid` → relaxes `via` while keeping `avoid` → relaxes both, staying within non-standby tiers before touching `standby` relays.
+  - `mode: "strict"` requires every installed primary and backup path to satisfy both `via` and `avoid` (dropping the route if no compliant path exists). Backup calculation excludes primary intermediates other than mandatory `strict` waypoints.
 
 ### 5.2 Cost Function & Node-Disjoint Backup
 

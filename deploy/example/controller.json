@@ -37,5 +37,8 @@
     { "dialer": 102, "listener": 1 },
     { "dialer": 102, "listener": 2 },
     { "dialer": 102, "listener": 3 }
+  ],
+  "path_policies": [
+    { "src_node": 11, "dst_node": 3, "via": [1], "avoid": [2], "mode": "prefer" }
   ]
 }

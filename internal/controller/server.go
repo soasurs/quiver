@@ -35,8 +35,9 @@ type Config struct {
 	KeyPath      string         `json:"key_path"`
 	WarmupSec    int            `json:"warmup_sec,omitzero"`
 	Policy       PolicyConfig   `json:"policy"`
-	Nodes        []pce.NodeSpec `json:"nodes"`
-	AllowedLinks []pce.LinkSpec `json:"allowed_links"`
+	Nodes        []pce.NodeSpec   `json:"nodes"`
+	AllowedLinks []pce.LinkSpec   `json:"allowed_links"`
+	PathPolicies []pce.PathPolicy `json:"path_policies,omitempty"`
 }
 
 // PolicyConfig is the JSON-friendly representation of pce.Policy.
@@ -83,6 +84,7 @@ type ServerOptions struct {
 	Policy       pce.Policy
 	Nodes        []pce.NodeSpec
 	AllowedLinks []pce.LinkSpec
+	PathPolicies []pce.PathPolicy
 	Logger       *slog.Logger
 }
 
@@ -163,6 +165,14 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	if len(opts.AllowedLinks) > 0 {
 		engine.SetAllowedLinks(opts.AllowedLinks)
+	}
+	if len(opts.PathPolicies) > 0 {
+		if err := engine.SetPathPolicies(opts.PathPolicies); err != nil {
+			_ = ln.Close()
+			_ = tr.Close()
+			_ = udpConn.Close()
+			return nil, fmt.Errorf("controller: path policies: %w", err)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -528,12 +538,13 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
-			"epoch":        s.epoch.Load(),
-			"online_nodes": uint8sToInts(onlineIDs),
-			"ack_epochs":   ackMap,
-			"nodes":        s.engine.SnapshotNodes(),
-			"links":        s.engine.SnapshotLinks(),
-			"paths":        paths,
+			"epoch":         s.epoch.Load(),
+			"online_nodes":  uint8sToInts(onlineIDs),
+			"ack_epochs":    ackMap,
+			"nodes":         s.engine.SnapshotNodes(),
+			"links":         s.engine.SnapshotLinks(),
+			"path_policies": s.engine.SnapshotPathPolicies(),
+			"paths":         paths,
 		})
 	})
 
@@ -663,6 +674,7 @@ func (c Config) ToServerOptions(caPEM, certPEM, keyPEM []byte, logger *slog.Logg
 		Policy:       c.Policy.toPCE(),
 		Nodes:        c.Nodes,
 		AllowedLinks: c.AllowedLinks,
+		PathPolicies: c.PathPolicies,
 		Logger:       logger,
 	}
 }
