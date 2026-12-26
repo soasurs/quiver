@@ -78,3 +78,39 @@ All throughput values are received bitrates (`Mbps`). CPU percentages are per-co
    - On paced UDP tests (`2G`/`4G -w 4M`), drops occurred at the sender `qv0` queue (`tx_dropped` under default `txqueuelen`) before entering Quiver (`UdpRcvbufErrors=0` on `4G`).
 4. **Zero-TUN relay efficiency**: In 2-hop mode, `qv-relay` forwards encrypted frames in place with zero TUN overhead and zero re-encryption, sustaining **`424.1k pps`** at `75.6%` of a single vCPU.
 5. **Checksum correctness**: After all benchmark runs, `nstat -az` confirmed zero `IpInHdrErrors`, `TcpInCsumErrors`, and `UdpInCsumErrors` on both `qv-edge-a` and `qv-edge-b`.
+
+---
+
+## Control-Plane Scaling Benchmarks
+
+Synthetic sparse dual-stack topologies matching Quiver's role model (oversea dual-stack ring/chords + domestic edges + relays with 1 standby) comparing `a0bd85f` (map-based bounded Dijkstra, synchronous `broadcastPeers`/`FibPush`, `RegisterResp` race) against the flat-array hop-DP PCE + debounced diff `PeerSync` + per-session async coalescing writer + race fix.
+
+### 1. PCE `ComputeAll` Scaling (`N = 6 .. 254`)
+
+| `N` | Edges | Pairs | Dir Links | Before Steady (`ms`) | After Steady (`ms`) | Speedup | Before Alloc (`MB`) | After Alloc (`MB`) | After 1s Tick? |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `6` | `4` | `6` | `28` | `0.23` | **`0.02`** | `11.5×` | `0.04` | **`0.01`** | OK (`0.002%`) |
+| `20` | `16` | `120` | `164` | `17.63` | **`0.23`** | `76.7×` | `2.91` | **`0.09`** | OK (`0.02%`) |
+| `50` | `40` | `780` | `410` | `586.84` | **`2.08`** | `282×` | `60.07` | **`0.62`** | OK (`0.21%`) |
+| `100` | `85` | `3,570` | `790` | `5,587.20` | **`4.36`** | **`1,281×`** | `414.98` | **`1.87`** | OK (`0.44%`) |
+| `200` | `175` | `15,225` | `1,550` | ~`90,000`+ (aborted) | **`13.16`** | — | — | **`6.34`** | OK (`1.32%`) |
+| `254` | `224` | `24,976` | `1,944` | ~`240,000`+ (aborted) | **`20.60`** | — | — | **`13.28`** | OK (`2.06%`) |
+
+### 2. Concurrent mTLS QUIC Controller (`SecP384r1MLKEM1024` + `ML-DSA-65`)
+
+All `N` agents connect simultaneously on startup (thundering herd) with `Warmup = 100ms`, then a primary relay is drained and edge `FibPush` convergence latency is measured (`ulimit -n 4096` for `N=254`).
+
+| `N` | Reg (`ms`) | `PeerSync` Storm (Before → After) | Races (Before → After) | Init FIB (`ms`) | Failover P50 / P99 (`ms`, After) | Before Fail P99 (`ms`) | Heap (`MB`) |
+| ---: | ---: | :---: | :---: | ---: | :---: | ---: | ---: |
+| `6` | `6.1` | `28` → **`6`** | `0` → **`0`** | `101.5` | **`0.2 / 0.2`** | `0.4` | `5.9` |
+| `20` | `21.9` | `232` → **`20`** | `2` → **`0`** | `103.2` | **`1.1 / 1.5`** | `27.2` | `10.0` |
+| `50` | `33.7` | `1,332` → **`50`** | `0` → **`0`** | `111.4` | **`4.3 / 5.6`** | `600.0` | `20.1` |
+| `100` | `53.3` | `5,244` → **`100`** | `8` → **`0`** | `122.2` | **`9.3 / 11.3`** | `11,182.8` | `35.6` |
+| `200` | `92.1` | **`200`** | **`0`** | `149.8` | **`24.9 / 29.8`** | — | `68.0` |
+| `254` | `132.4` | **`210`** | **`0`** | `183.8` | **`16.6 / 28.3`** | — | `104.4` |
+
+### Key Control-Plane Fixes
+- **Single-source flat-array hop-DP (`internal/pce`)**: Precomputes flat `[256]` node arrays and sorted adjacency/lookup matrices once per `ComputeAll`, replaces map-based bounded Dijkstra with zero-alloc hop-DP (`MaxHops=4`), and memoizes results per source across destinations and backup exclusion keys.
+- **`RegisterResp` / `PeerSync` ordering race (`internal/controller`)**: Sends `MsgRegisterResp` on the control stream *before* publishing the session into `s.sessions`, eliminating the race where concurrent `broadcastPeers()` could overtake `RegisterResp`.
+- **Debounced diff `PeerSync` & async coalescing writer (`internal/controller`)**: Removes synchronous $O(N^2)$ `broadcastPeers()` from `handleConn`, moves JSON encoding outside `s.mu`, and pushes `PeerSync`/`FibPush` through per-session non-blocking coalescing writer goroutines with a 5s write deadline.
+
