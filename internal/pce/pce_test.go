@@ -740,3 +740,70 @@ func TestDualStackSelectionAndHysteresis(t *testing.T) {
 		t.Fatalf("expected 1-8 to recover back to v6 after hold-down+degrade confirm, got %q", got)
 	}
 }
+
+func TestTailAndJitterCost(t *testing.T) {
+	// 1. Backward compatibility when RTTP95Ms and JitterMs are unset (0).
+	{
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "a", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 2, Name: "b", Role: control.RoleOversea, Prefixes: []string{"10.200.2.0/24"}})
+		e.SetAllowedLinks([]LinkSpec{{Dialer: 1, Listener: 2}})
+		e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 2, Up: true, RTTP50Ms: 50}})
+		e.UpdateLinkReport(2, []control.LinkMetrics{{PeerID: 1, Up: true, RTTP50Ms: 50}})
+		e.ComputeAll(time.Unix(10000, 0))
+		paths := e.SnapshotPaths()
+		if len(paths) != 1 || paths[0].Cost != 50 {
+			t.Fatalf("expected exact cost 50 when p95/jitter unset, got %+v", paths)
+		}
+	}
+
+	// 2. Path selection prefers stable path (cost 181) over heavy tail/jitter path (P50=150, P95=230, Jit=25 -> cost 215).
+	{
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "a", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 2, Name: "b", Role: control.RoleOversea, Prefixes: []string{"10.200.2.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 3, Name: "c", Role: control.RoleOversea})
+		e.SetAllowedLinks([]LinkSpec{
+			{Dialer: 1, Listener: 2},
+			{Dialer: 1, Listener: 3},
+			{Dialer: 3, Listener: 2},
+		})
+		set := func(u, v uint8, p50, p95, jit float64) {
+			e.UpdateLinkReport(u, []control.LinkMetrics{{PeerID: v, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
+			e.UpdateLinkReport(v, []control.LinkMetrics{{PeerID: u, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
+		}
+		// Direct 1<->2: 150 + 0.5*(230-150) + 1.0*25 = 215.
+		set(1, 2, 150, 230, 25)
+		// Via 3: (90 + 0.5*0.5 + 0.25) * 2 = 181.
+		set(1, 3, 90, 90.5, 0.25)
+		set(3, 2, 90, 90.5, 0.25)
+
+		fibs, _ := e.ComputeAll(time.Unix(10100, 0))
+		fe, ok := findEntry(fibs[1], "10.200.2.0/24")
+		if !ok || !slices.Equal(fe.PrimaryPath, []uint8{3, 2}) {
+			t.Fatalf("expected stable path [3 2] (cost 181) over jittery [2] (cost 215), got %v ok=%v", fe.PrimaryPath, ok)
+		}
+		if got := e.SnapshotPaths()[0].Cost; got != 181 {
+			t.Fatalf("expected cost 181, got %.2f", got)
+		}
+	}
+
+	// 3. Dual-stack active_family prefers cleaner v4 over jittery v6 with lower P50.
+	{
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "hkg", Role: control.RoleOversea, Endpoint: "1.1.1.1:9444", EndpointV6: "[2001:db8::1]:9444", Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 8, Name: "sjc", Role: control.RoleOversea, Endpoint: "8.8.8.8:9444", EndpointV6: "[2001:db8::8]:9444", Prefixes: []string{"10.200.8.0/24"}})
+		e.SetAllowedLinks([]LinkSpec{{Dialer: 1, Listener: 8}})
+		setDual := func(fam string, p50, p95, jit float64) {
+			e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 8, Family: fam, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
+			e.UpdateLinkReport(8, []control.LinkMetrics{{PeerID: 1, Family: fam, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
+		}
+		setDual(control.LinkFamilyV6, 148, 228, 25) // 148 + 40 + 25 = 213
+		setDual(control.LinkFamilyV4, 188, 189, 0.3) // 188 + 0.5 + 0.3 = 188.8
+
+		e.ComputeAll(time.Unix(10200, 0))
+		if got := e.SnapshotActiveFamilies()["1-8"]; got != control.LinkFamilyV4 {
+			t.Fatalf("expected active family v4 (cost 188.8) over jittery v6 (cost 213), got %q", got)
+		}
+	}
+}

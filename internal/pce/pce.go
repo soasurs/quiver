@@ -20,6 +20,8 @@ const MaxEvents = 200
 
 // Policy tunes edge scoring, hard pruning, and anti-flapping hysteresis.
 type Policy struct {
+	TailWeight      float64       `json:"tail_weight"`
+	JitterWeight    float64       `json:"jitter_weight"`
 	LossWeight      float64       `json:"loss_weight"`
 	MaxLossPct      float64       `json:"max_loss_pct"`
 	LoadWeight      float64       `json:"load_weight"`
@@ -31,6 +33,8 @@ type Policy struct {
 // DefaultPolicy returns sensible production defaults.
 func DefaultPolicy() Policy {
 	return Policy{
+		TailWeight:      0.5,
+		JitterWeight:    1.0,
 		LossWeight:      50.0,
 		MaxLossPct:      10.0,
 		LoadWeight:      20.0,
@@ -216,6 +220,12 @@ type Engine struct {
 // NewEngine creates a PCE engine with the supplied policy (zero fields filled with defaults).
 func NewEngine(policy Policy) *Engine {
 	def := DefaultPolicy()
+	if policy.TailWeight <= 0 {
+		policy.TailWeight = def.TailWeight
+	}
+	if policy.JitterWeight <= 0 {
+		policy.JitterWeight = def.JitterWeight
+	}
 	if policy.LossWeight <= 0 {
 		policy.LossWeight = def.LossWeight
 	}
@@ -634,12 +644,17 @@ func (e *Engine) evalFamilyLinkLocked(u, v uint8, family string, enforceMaxLoss 
 	if (hasUV && !uv.Up) || (hasVU && !vu.Up) {
 		return 0, 0, 0, 0, false
 	}
+	var p95, jitter float64
 	if hasUV {
 		rtt = max(rtt, uv.RTTP50Ms)
+		p95 = max(p95, uv.RTTP95Ms)
+		jitter = max(jitter, uv.JitterMs)
 		loss = max(loss, uv.LossPct)
 	}
 	if hasVU {
 		rtt = max(rtt, vu.RTTP50Ms)
+		p95 = max(p95, vu.RTTP95Ms)
+		jitter = max(jitter, vu.JitterMs)
 		loss = max(loss, vu.LossPct)
 	}
 	if enforceMaxLoss && loss > e.policy.MaxLossPct {
@@ -664,7 +679,8 @@ func (e *Engine) evalFamilyLinkLocked(u, v uint8, family string, enforceMaxLoss 
 	if capBps > 0 && peakBps > 0 {
 		loadUtil = min(1.0, float64(peakBps)/float64(capBps))
 	}
-	cost = rtt + e.policy.LossWeight*loss + e.policy.LoadWeight*loadUtil
+	tail := max(0.0, p95-rtt)
+	cost = rtt + e.policy.TailWeight*tail + e.policy.JitterWeight*jitter + e.policy.LossWeight*loss + e.policy.LoadWeight*loadUtil
 	if cost < 0.01 {
 		cost = 0.01
 	}
@@ -787,38 +803,38 @@ func (e *Engine) recomputeLinkFamiliesLocked(now time.Time) []RouteEvent {
 	return events
 }
 
-// linkStatsLocked returns merged bidirectional link state between u and v using the selected family
+// linkStatsLocked returns the base cost between u and v using the selected family
 // (or falling back to the alternate family if the selected one is down).
-func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (rtt, loss float64, loadUtil float64, ok bool) {
+func (e *Engine) linkStatsLocked(u, v uint8, enforceMaxLoss bool) (baseCost float64, ok bool) {
 	pk := makePair(u, v)
 	if active := e.activeFamilyLocked(pk); active != "" {
-		if rtt, loss, loadUtil, _, ok = e.evalFamilyLinkLocked(u, v, active, enforceMaxLoss); ok {
-			return rtt, loss, loadUtil, true
+		if _, _, _, c, ok := e.evalFamilyLinkLocked(u, v, active, enforceMaxLoss); ok {
+			return c, true
 		}
 		alt := control.LinkFamilyV6
 		if active == control.LinkFamilyV6 {
 			alt = control.LinkFamilyV4
 		}
-		if rtt, loss, loadUtil, _, ok = e.evalFamilyLinkLocked(u, v, alt, enforceMaxLoss); ok {
-			return rtt, loss, loadUtil, true
+		if _, _, _, c, ok := e.evalFamilyLinkLocked(u, v, alt, enforceMaxLoss); ok {
+			return c, true
 		}
-		return 0, 0, 0, false
+		return 0, false
 	}
 
-	r4, l4, u4, c4, ok4 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV4, enforceMaxLoss)
-	r6, l6, u6, c6, ok6 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV6, enforceMaxLoss)
+	_, _, _, c4, ok4 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV4, enforceMaxLoss)
+	_, _, _, c6, ok6 := e.evalFamilyLinkLocked(u, v, control.LinkFamilyV6, enforceMaxLoss)
 	switch {
 	case ok4 && ok6:
 		if c6 < c4 {
-			return r6, l6, u6, true
+			return c6, true
 		}
-		return r4, l4, u4, true
+		return c4, true
 	case ok4:
-		return r4, l4, u4, true
+		return c4, true
 	case ok6:
-		return r6, l6, u6, true
+		return c6, true
 	default:
-		return 0, 0, 0, false
+		return 0, false
 	}
 }
 
@@ -854,11 +870,10 @@ func (e *Engine) pathUsesStandbyLocked(path []uint8) bool {
 }
 
 func (e *Engine) edgeCostLocked(u, v, dst uint8, enforceMaxLoss bool) (float64, bool) {
-	rtt, loss, loadUtil, ok := e.linkStatsLocked(u, v, enforceMaxLoss)
+	cost, ok := e.linkStatsLocked(u, v, enforceMaxLoss)
 	if !ok {
 		return 0, false
 	}
-	cost := rtt + e.policy.LossWeight*loss + e.policy.LoadWeight*loadUtil
 	if v != dst {
 		if nv := e.nodes[v]; nv != nil {
 			cost += nv.QuotaPenalty

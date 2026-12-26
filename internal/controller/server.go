@@ -43,16 +43,24 @@ type Config struct {
 
 // PolicyConfig is the JSON-friendly representation of pce.Policy.
 type PolicyConfig struct {
-	LossWeight         float64 `json:"loss_weight,omitzero"`
-	MaxLossPct         float64 `json:"max_loss_pct,omitzero"`
-	LoadWeight         float64 `json:"load_weight,omitzero"`
-	HysteresisRatio    float64 `json:"hysteresis_ratio,omitzero"`
-	DegradeConfirmSec  int     `json:"degrade_confirm_sec,omitzero"`
-	HoldDownSec        int     `json:"hold_down_sec,omitzero"`
+	TailWeight        float64 `json:"tail_weight,omitzero"`
+	JitterWeight      float64 `json:"jitter_weight,omitzero"`
+	LossWeight        float64 `json:"loss_weight,omitzero"`
+	MaxLossPct        float64 `json:"max_loss_pct,omitzero"`
+	LoadWeight        float64 `json:"load_weight,omitzero"`
+	HysteresisRatio   float64 `json:"hysteresis_ratio,omitzero"`
+	DegradeConfirmSec int     `json:"degrade_confirm_sec,omitzero"`
+	HoldDownSec       int     `json:"hold_down_sec,omitzero"`
 }
 
 func (pc PolicyConfig) toPCE() pce.Policy {
 	p := pce.DefaultPolicy()
+	if pc.TailWeight > 0 {
+		p.TailWeight = pc.TailWeight
+	}
+	if pc.JitterWeight > 0 {
+		p.JitterWeight = pc.JitterWeight
+	}
 	if pc.LossWeight > 0 {
 		p.LossWeight = pc.LossWeight
 	}

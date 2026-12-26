@@ -6,6 +6,8 @@
   "key_path": "/etc/quiver/controller.key",
   "warmup_sec": 15,
   "policy": {
+    "tail_weight": 0.5,
+    "jitter_weight": 1.0,
     "loss_weight": 50.0,
     "max_loss_pct": 10.0,
     "load_weight": 20.0,
