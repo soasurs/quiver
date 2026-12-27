@@ -19,7 +19,7 @@
   "tun": {
     "enabled": true,
     "name": "qv0",
-    "mtu": 1300,
+    "mtu": 1360,
     "addresses": ["10.200.11.1/24", "fd20:200:11::1/64"],
     "routes": ["10.200.0.0/16", "fd20:200::/32"]
   },
@@ -29,7 +29,9 @@
       "listen": ":18080",
       "target": "10.200.2.1:8080",
       "proto": "tcp+udp",
-      "idle_timeout_sec": 300
+      "idle_timeout_sec": 300,
+      "max_tcp_conns": 2048,
+      "max_udp_sessions": 512
     }
   ]
 }

@@ -1,8 +1,8 @@
-# Quiver Data-Plane Benchmarks
+# Quiver Data-Plane & Control-Plane Benchmarks
 
-Local container benchmarks comparing Quiver's post-quantum AEAD-over-UDP data plane (`AES-256-GCM`) across four revisions and against Linux kernel WireGuard and raw Docker `veth`.
+Local container benchmarks comparing Quiver's post-quantum AEAD-over-UDP data plane (`AES-256-GCM`) across four revisions and against Linux kernel WireGuard and raw Docker `veth`, followed by synthetic control-plane scaling benchmarks up to `N = 254`.
 
-## Highlights (`UDP_SEGMENT`/`UDP_GRO` + TUN UDP GRO + Zero-Alloc Hot Path)
+## Highlights (`0f990d4`)
 
 - **1-hop TCP**: **`7,932.1 Mbps`** (1-stream, `retr 4`, **`+47.2%`** vs `c9a0a41`, **`3.33×`** kernel WireGuard's `2,381.7 Mbps`) / **`8,152.2 Mbps`** (4-stream, **`+40.5%`** vs `c9a0a41`, **`3.36×`** kernel WireGuard's `2,425.4 Mbps`), with sender `sys` CPU cut from `58.8%` to **`16.3%`** on 1-stream (`3.6×` lower).
 - **1-hop UDP `-b 0` (`1200B`, `-w 4M`)**: **`7,939.0 Mbps`** (1-stream, **`+118.3%`** vs `c9a0a41`) / **`9,559.9 Mbps`** (2-stream, **`+143.8%`** vs `c9a0a41`, **`2.44×`**), with receiver TUN write rate cut from `394.2k pps` to **`31.5k pps`** (`12.5×` fewer TUN writes via `UDP_L4` GRO).
@@ -11,11 +11,11 @@ Local container benchmarks comparing Quiver's post-quantum AEAD-over-UDP data pl
 - **Port-Forward (`:22391`) + 2-hop Relay**: **`5,802.5 Mbps`** (TCP 1-stream, **`+54.0%`**) / **`8,423.7 Mbps`** (TCP 4-stream, **`+131.1%`**) / **`995.5 Mbps`** (UDP `1G -w 4M`, `0.40%` loss, CPU halved on all 3 nodes) / **`5,126.7 Mbps`** (UDP `-b 0 -w 4M` via batched lock-free `UDPRelay`).
 - **Checksum integrity**: `IpInHdrErrors = 0`, `TcpInCsumErrors = 0`, and `UdpInCsumErrors = 0` on both edge nodes.
 
-> **Note**: `c9a0a41` and earlier were measured on OrbStack Kernel `7.2.12`; the latest revision was measured on OrbStack Kernel `7.3.7` on the same 12 vCPU `linux/arm64` host with identical MTU `1300`.
+> **Note**: `62d86fb`..`c9a0a41` were measured on OrbStack Kernel `7.2.12`; `0f990d4` was measured on OrbStack Kernel `7.3.7` on the same 12 vCPU `linux/arm64` host with identical MTU `1300`.
 
 ## Test Environment & Topology
 
-- **Host**: OrbStack Linux VM (`linux/arm64`, 12 vCPU, Kernel `7.2.12`, ARMv8 AES-NI/PMULL).
+- **Host**: OrbStack Linux VM (`linux/arm64`, 12 vCPU, Kernel `7.2.12` for `62d86fb`..`c9a0a41` / `7.3.7` for `0f990d4`, ARMv8 AES-NI/PMULL).
 - **Build**: Go `1.27.5`, `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`.
 - **Containers**: Three `alpine:3.21` containers on Docker bridge `172.30.0.0/24`:
   - `qv-edge-a` (`172.30.0.11`, node `1`): TUN `qv0` (MTU `1300`), `10.200.1.1/24` (1-hop) & `10.200.11.1/24` (2-hop), port-forward `:22391 -> 10.200.22.1:5201`.
@@ -35,7 +35,7 @@ Local container benchmarks comparing Quiver's post-quantum AEAD-over-UDP data pl
 | `62d86fb` | Baseline PQ AEAD-over-UDP (`AES-256-GCM`) with single-packet TUN & UDP syscalls and zero-alloc `netip.AddrPort` hot path. |
 | `1ebfc01` | Added Linux `recvmmsg`/`sendmmsg` batching (`MaxBatchSize=64`), `IFF_VNET_HDR` GSO/GRO (`TSO4`/`TSO6`/`USO4`/`USO6`), pure-Go `SplitGSO` & `tcpGROCoalescer`, `DataHeadroom=20` in-place zero-copy, and lock-free `rxMap`. |
 | `c9a0a41` | Added `activeMask uint16` + fast non-TCP bypass in `tcpGROCoalescer`, non-blocking `rawConn.Read` multi-packet TUN drain, `count==1` `WriteToUDPAddrPort` fast path, and incremental `rxBatchState` reset. |
-| `HEAD` (`perf`) | Added outer UDP `UDP_SEGMENT` scatter-gather GSO + `UDP_GRO` super-packet RX, TUN RX `UDP_L4` GRO (64-segment cap), 64-bit native-endian `checksumUpdate`, zero-alloc pre-bound `rawConn` closures & `Agent` RX buffers, lock-free single-reader `replayWindow`, batch-level `lastRxNS`/padded byte counters, 1-slot `rxSID` cache, batched lock-free `UDPRelay`, and scalable per-prefix-length FIB map (`>8` routes). |
+| `0f990d4` | Added outer UDP `UDP_SEGMENT` scatter-gather GSO + `UDP_GRO` super-packet RX, TUN RX `UDP_L4` GRO (64-segment cap), 64-bit native-endian `checksumUpdate`, zero-alloc pre-bound `rawConn` closures & `Agent` RX buffers, lock-free single-reader `replayWindow`, batch-level `lastRxNS`/padded byte counters, 1-slot `rxSID` cache, batched lock-free `UDPRelay`, and scalable per-prefix-length FIB map (`>8` routes). |
 
 ## Reference Baselines
 
@@ -51,7 +51,7 @@ Local container benchmarks comparing Quiver's post-quantum AEAD-over-UDP data pl
 
 All throughput values are received bitrates (`Mbps`). CPU percentages are per-container `quiverd` usage (`100% = 1 vCPU`).
 
-| Scenario | Mode | `62d86fb` | `1ebfc01` | `c9a0a41` | `HEAD` (`perf`) | `HEAD` CPU / PPS |
+| Scenario | Mode | `62d86fb` | `1ebfc01` | `c9a0a41` | `0f990d4` | `0f990d4` CPU / PPS |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | 1-hop Direct | TCP 1-stream | `2,968.9` (`retr 52`, a:`59.1%` u16.7/s42.4, b:`54.9%`, `qv0` TX `285.7k`) | `5,093.3` (`retr 5`, a:`86.7%` u28.6/s58.1, b:`79.4%` u29.4/s50.1, `qv0` TX `14.0k`) | `5,388.5` (`retr 1`, a:`86.9%` u28.1/s58.8, b:`81.3%`) | **`7,932.1`** (`retr 4`) | a:`48.1%` (u31.8/s16.3), b:`83.2%` (u34.7/s48.5), `qv0` TX `20.5k` |
 | 1-hop Direct | TCP 4-stream | `2,936.2` (`retr 2123`, a:`57.6%`, b:`56.6%`) | `5,557.7` (`retr 29`, a:`97.8%` u32.3/s65.4, b:`91.6%` u32.1/s59.5) | `5,801.9` (`retr 32`, a:`95.9%`, b:`89.4%`) | **`8,152.2`** (`retr 1020`) | a:`58.3%` (u35.9/s22.4), b:`108.4%` (u40.9/s67.5), `qv0` TX `18.3k` |
@@ -78,15 +78,18 @@ All throughput values are received bitrates (`Mbps`). CPU percentages are per-co
    - `1ebfc01` regressed 1-hop UDP `-b 0` from `3,491.5` to `2,667.2 Mbps` because `linuxTUN.ReadBatch` performed only one `file.Read` per batch for non-GSO packets (causing `sendmmsg(1)`) and `tcpGROCoalescer.coalesceBatch` scanned all 16 × 65 KB-strided `flows` slots even for pure-UDP traffic (raising `edge-b` user CPU to `u36.6%`).
    - `c9a0a41` fixed both with a non-blocking `rawConn.Read` drain loop (up to 64 queued non-GSO packets per batch) and an `activeMask uint16` + fast non-TCP bypass, cutting `edge-b` user CPU nearly in half (`u36.6% -> u19.8%`) and total CPU from `74.2%` to `53.5%`.
    - Under `iperf3 -s`'s default `212KB` UDP receive buffer, faster 64-packet bursts overflowed the test server's socket buffer (`UdpRcvbufErrors=242,196`, `qv0 rx_dropped=0`). Passing `-w 4M` lifted delivered 1-hop UDP `-b 0` throughput to **`3,637.0 Mbps`** (`-P 2`: **`3,922.0 Mbps`**).
-   - On paced UDP tests (`2G`/`4G -w 4M`), drops occurred at the sender `qv0` queue (`tx_dropped` under default `txqueuelen`) before entering Quiver (`UdpRcvbufErrors=0` on `4G`).
-4. **Zero-TUN relay efficiency**: In 2-hop mode, `qv-relay` forwards encrypted frames in place with zero TUN overhead and zero re-encryption, sustaining **`424.1k pps`** at `75.6%` of a single vCPU.
+4. **Zero-TUN relay efficiency**: In 2-hop mode, `qv-relay` forwards frames in place with zero TUN overhead and in-place hop-by-hop AEAD re-encryption, sustaining **`424.1k pps`** at `75.6%` on `c9a0a41` and **`7.49 Gbps`** TCP / **`7.63 Gbps`** UDP on `0f990d4`.
 5. **Checksum correctness**: After all benchmark runs, `nstat -az` confirmed zero `IpInHdrErrors`, `TcpInCsumErrors`, and `UdpInCsumErrors` on both `qv-edge-a` and `qv-edge-b`.
+6. **Kernel UDP offload & zero-alloc hot path (`0f990d4`)**:
+   - Outer `UDP_SEGMENT` scatter-gather GSO + `UDP_GRO` cut sender `sys` CPU **`3.6×`** on 1-hop TCP 1-stream (`58.8% -> 16.3%`) and relay CPU nearly in half on 2-hop TCP 1-stream (`75.6% -> 39.1%`, `sys 8.2%`), pushing 1-hop TCP to **`7.93–8.15 Gbps`** and PF+2-hop TCP 4-stream to **`8.42 Gbps`**.
+   - TUN RX `UDP_L4` GRO cut receiver `qv0` writes **`12.5×`** (`394.2k -> 31.5k pps`), lifting 1-hop UDP `-b 0 -w 4M` to **`7.94 Gbps`** (1s) / **`9.56 Gbps`** (2s).
+   - 64-bit native-endian checksums, pre-bound `rawConn` callbacks, lock-free single-reader `replayWindow`, batch-level `lastRxNS`/padded byte counters, 1-slot `rxSID` cache, and batched lock-free `UDPRelay` eliminated per-batch hot-path heap allocations and halved CPU across all three nodes on `PF+2hop UDP 1G`.
 
 ---
 
 ## Control-Plane Scaling Benchmarks
 
-Synthetic sparse dual-stack topologies matching Quiver's role model (oversea dual-stack ring/chords + domestic edges + relays with 1 standby) comparing `a0bd85f` (map-based bounded Dijkstra, synchronous `broadcastPeers`/`FibPush`, `RegisterResp` race) against the flat-array hop-DP PCE + debounced diff `PeerSync` + per-session async coalescing writer + race fix.
+Synthetic sparse dual-stack topologies matching Quiver's role model (oversea dual-stack ring/chords + domestic edges + relays with 1 standby) comparing `a0bd85f` (map-based bounded Dijkstra, synchronous `broadcastPeers`/`FibPush`, `RegisterResp` race) against `6482af9` (flat-array hop-DP PCE + debounced diff `PeerSync` + per-session async coalescing writer + race fix).
 
 ### 1. PCE `ComputeAll` Scaling (`N = 6 .. 254`)
 
@@ -116,4 +119,3 @@ All `N` agents connect simultaneously on startup (thundering herd) with `Warmup 
 - **Single-source flat-array hop-DP (`internal/pce`)**: Precomputes flat `[256]` node arrays and sorted adjacency/lookup matrices once per `ComputeAll`, replaces map-based bounded Dijkstra with zero-alloc hop-DP (`MaxHops=4`), and memoizes results per source across destinations and backup exclusion keys.
 - **`RegisterResp` / `PeerSync` ordering race (`internal/controller`)**: Sends `MsgRegisterResp` on the control stream *before* publishing the session into `s.sessions`, eliminating the race where concurrent `broadcastPeers()` could overtake `RegisterResp`.
 - **Debounced diff `PeerSync` & async coalescing writer (`internal/controller`)**: Removes synchronous $O(N^2)$ `broadcastPeers()` from `handleConn`, moves JSON encoding outside `s.mu`, and pushes `PeerSync`/`FibPush` through per-session non-blocking coalescing writer goroutines with a 5s write deadline.
-

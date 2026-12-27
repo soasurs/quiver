@@ -13,14 +13,14 @@
     "loss_weight": 50.0,
     "max_loss_pct": 10.0,
     "load_weight": 20.0,
-    "hysteresis_ratio": 0.3,
+    "hysteresis_ratio": 0.15,
     "degrade_confirm_sec": 30,
     "hold_down_sec": 60
   },
   "nodes": [
-    { "node_id": 1, "name": "edge-a1", "role": "oversea", "endpoint": "203.0.113.11:9444", "prefixes": ["10.200.1.0/24", "fd20:200:1::/48"] },
-    { "node_id": 2, "name": "edge-a2", "role": "oversea", "endpoint": "203.0.113.12:9444", "prefixes": ["10.200.2.0/24", "fd20:200:2::/48"], "max_transit_bps": 30000000 },
-    { "node_id": 3, "name": "edge-a3", "role": "oversea", "endpoint": "203.0.113.13:9444", "prefixes": ["10.200.3.0/24", "fd20:200:3::/48"] },
+    { "node_id": 1, "name": "edge-a1", "role": "oversea", "endpoint": "203.0.113.11:9444", "endpoint_v6": "[2001:db8:1::11]:9444", "prefixes": ["10.200.1.0/24", "fd20:200:1::/48"] },
+    { "node_id": 2, "name": "edge-a2", "role": "oversea", "endpoint": "203.0.113.12:9444", "endpoint_v6": "[2001:db8:2::12]:9444", "prefixes": ["10.200.2.0/24", "fd20:200:2::/48"], "max_transit_bps": 30000000 },
+    { "node_id": 3, "name": "edge-a3", "role": "oversea", "endpoint": "203.0.113.13:9444", "endpoint_v6": "[2001:db8:3::13]:9444", "prefixes": ["10.200.3.0/24", "fd20:200:3::/48"] },
     { "node_id": 11, "name": "edge-b1", "role": "domestic", "prefixes": ["10.200.11.0/24", "fd20:200:11::/48"] },
     { "node_id": 12, "name": "edge-b2", "role": "domestic", "prefixes": ["10.200.12.0/24", "fd20:200:12::/48"], "no_transit": true },
     { "node_id": 101, "name": "relay-1", "role": "relay", "endpoint": "198.51.100.101:9444" },
