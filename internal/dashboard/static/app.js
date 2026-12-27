@@ -240,8 +240,14 @@ function renderHeaderAndKPIs() {
 
   const epoch = topo.epoch || 0;
   const ackMap = topo.ack_epochs || {};
+  const pushedMap = topo.pushed_epochs || {};
   const edgeNodes = nodes.filter((n) => Array.isArray(n.prefixes) && n.prefixes.length > 0);
-  const converged = edgeNodes.filter((n) => (ackMap[String(n.node_id)] || ackMap[n.node_id] || 0) >= epoch).length;
+  const converged = edgeNodes.filter((n) => {
+    if (!state.onlineSet.has(n.node_id)) return false;
+    const ack = ackMap[String(n.node_id)] || ackMap[n.node_id] || 0;
+    const pushed = pushedMap[String(n.node_id)] || pushedMap[n.node_id] || 0;
+    return pushed > 0 ? ack >= pushed : ack >= epoch;
+  }).length;
   dom.kpiEpoch.textContent = `${converged} / ${edgeNodes.length}`;
   dom.kpiEpoch.title = t("kpi.fibTip", { converged, total: edgeNodes.length, epoch });
   dom.kpiEpochSub.textContent = t("kpi.fibEpoch", { epoch });
@@ -394,7 +400,9 @@ function renderNodeInspector(n) {
   const suspect = state.suspectSet.has(n.node_id);
   const autoDrained = state.autoDrainSet.has(n.node_id);
   const meta = (topo.agent_meta || {})[String(n.node_id)] || (topo.agent_meta || {})[n.node_id] || null;
-  const ackEp = (topo.ack_epochs || {})[String(n.node_id)] ?? (topo.ack_epochs || {})[n.node_id];
+  const ackEp = (topo.ack_epochs || {})[String(n.node_id)] ?? (topo.ack_epochs || {})[n.node_id] ?? 0;
+  const pushedEp = (topo.pushed_epochs || {})[String(n.node_id)] ?? (topo.pushed_epochs || {})[n.node_id] ?? 0;
+  const epochDisplay = pushedEp > 0 && ackEp < pushedEp ? `${ackEp} / ${pushedEp}` : (ackEp ? String(ackEp) : "—");
 
   const badges = el("div");
   badges.appendChild(pill(t(online ? "pill.online" : "pill.offline"), online ? "ok" : "bad"));
@@ -410,7 +418,7 @@ function renderNodeInspector(n) {
     el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.sessionUptime") }), el("div", { class: "kv-v", text: meta?.connected_at ? formatUptime(meta.connected_at) : "—" })),
     el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.epV4") }), el("div", { class: "kv-v", text: n.endpoint || "—" })),
     el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.epV6") }), el("div", { class: "kv-v", text: n.endpoint_v6 || "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.ackEpoch") }), el("div", { class: "kv-v", text: ackEp ? String(ackEp) : "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.ackEpoch") }), el("div", { class: "kv-v", text: epochDisplay })),
     el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.capQuota") }),
       el("div", { class: "kv-v", text: `${n.max_transit_bps ? formatBps(n.max_transit_bps) : "∞"} / +${n.quota_penalty || 0}` })),
   ));

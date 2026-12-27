@@ -444,7 +444,7 @@ func TestControllerSecurityHardening(t *testing.T) {
 		t.Fatalf("decode /api/topology: %v", err)
 	}
 	authResp.Body.Close()
-	for _, field := range []string{"controller_version", "controller_started_at", "agent_meta", "policy"} {
+	for _, field := range []string{"controller_version", "controller_started_at", "pushed_epochs", "agent_meta", "policy"} {
 		if _, ok := topoBody[field]; !ok {
 			t.Fatalf("expected enriched field %q in /api/topology", field)
 		}

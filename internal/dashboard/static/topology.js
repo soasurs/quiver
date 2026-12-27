@@ -46,9 +46,9 @@ function computeLayout(nodes) {
     colX[nonEmptyCols[0]] = 230;
     colX[nonEmptyCols[1]] = 630;
   } else {
-    colX.domestic = 140;
-    colX.relay = 425;
-    colX.oversea = 700;
+    colX.domestic = 135;
+    colX.relay = 405;
+    colX.oversea = 665;
   }
 
   const pos = new Map();
@@ -107,7 +107,7 @@ function buildCurve(pa, pb) {
     // Same column: curve outward so non-adjacent nodes don't pass through middle nodes.
     const dist = Math.abs(dy);
     const dir = pa.col === "domestic" ? -1 : 1;
-    const bow = dist > 165 ? 92 * dir : 34 * dir;
+    const bow = dist > 165 ? (dir > 0 ? 236 : -190) : 34 * dir;
     const cx = pa.x + bow;
     const cy = (pa.y + pb.y) / 2;
     return {
@@ -143,7 +143,7 @@ export function renderTopology(svg, state, callbacks) {
   const suspectSet = state.suspectSet;
   const autoDrainSet = state.autoDrainSet;
   const ackMap = topo.ack_epochs || {};
-  const globalEpoch = topo.epoch || 0;
+  const pushedMap = topo.pushed_epochs || {};
   const activeFamilies = topo.active_families || {};
   const policy = topo.policy || {};
 
@@ -287,12 +287,14 @@ export function renderTopology(svg, state, callbacks) {
     const autoDrained = autoDrainSet.has(n.node_id);
     const isSelected = state.selection?.type === "node" && state.selection.id === n.node_id;
     const isOnPath = hopOrder.has(n.node_id);
+    const ackEp = ackMap[String(n.node_id)] || ackMap[n.node_id] || 0;
+    const pushedEp = pushedMap[String(n.node_id)] || pushedMap[n.node_id] || 0;
     const isLagging =
       online &&
       Array.isArray(n.prefixes) &&
       n.prefixes.length > 0 &&
-      globalEpoch > 0 &&
-      (ackMap[String(n.node_id)] || ackMap[n.node_id] || 0) < globalEpoch;
+      pushedEp > 0 &&
+      ackEp < pushedEp;
 
     const dimmed = hasPathHighlight && !isOnPath && !state.backupNodeSet.has(n.node_id);
     const cls = [

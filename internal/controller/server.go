@@ -119,6 +119,7 @@ type agentSession struct {
 	pendingPeers *control.PeerSync
 	pendingFIB   *control.FibPush
 	notifyCh     chan struct{}
+	pushedEp     atomic.Uint64
 	ackEp        atomic.Uint64
 }
 
@@ -773,6 +774,7 @@ func (s *Server) runRecompute() {
 	s.mu.Unlock()
 
 	for _, p := range pushes {
+		p.sess.pushedEp.Store(nextEpoch)
 		p.sess.enqueueFIB(control.FibPush{
 			Epoch:   nextEpoch,
 			Entries: p.entries,
@@ -832,9 +834,11 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 		s.mu.RLock()
 		onlineIDs := slices.Sorted(maps.Keys(s.sessions))
 		ackMap := make(map[uint8]uint64, len(s.sessions))
+		pushedMap := make(map[uint8]uint64, len(s.sessions))
 		agentMeta := make(map[uint8]jsonAgentMeta, len(s.sessions))
 		for id, sess := range s.sessions {
 			ackMap[id] = sess.ackEp.Load()
+			pushedMap[id] = sess.pushedEp.Load()
 			agentMeta[id] = jsonAgentMeta{
 				Version:     sess.version,
 				ConnectedAt: sess.connectedAt,
@@ -873,6 +877,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"auto_drained_nodes":    uint8sToInts(s.engine.SnapshotAutoDrained()),
 			"suspected_nodes":       uint8sToInts(s.engine.SnapshotSuspected(now)),
 			"ack_epochs":            ackMap,
+			"pushed_epochs":         pushedMap,
 			"agent_meta":            agentMeta,
 			"policy": map[string]any{
 				"tail_weight":         pol.TailWeight,
