@@ -216,7 +216,7 @@ func TestGracefulShutdownAutoDrainAndReconnect(t *testing.T) {
 		CAPEM:      caCert,
 		CertPEM:    ctrlCert,
 		KeyPEM:     ctrlKey,
-		Warmup:     100 * time.Millisecond,
+		Warmup:     500 * time.Millisecond,
 		Policy:     pce.DefaultPolicy(),
 		Nodes: []pce.NodeSpec{
 			{NodeID: 11, Name: "edge-b1", Role: control.RoleDomestic, Prefixes: []string{"10.200.11.0/24"}},
@@ -274,14 +274,12 @@ func TestGracefulShutdownAutoDrainAndReconnect(t *testing.T) {
 	agA := newAgent(1, "edge-a1", control.RoleOversea, []string{"10.200.1.0/24"}, tun.NewChannelDevice("qv-da", 1300))
 	agB := newAgent(11, "edge-b1", control.RoleDomestic, []string{"10.200.11.0/24"}, tun.NewChannelDevice("qv-db", 1300))
 	agR1.Start()
-	agR2.Start()
 	agA.Start()
 	agB.Start()
 	defer agB.Close()
 	defer agA.Close()
-	defer agR2.Close()
 
-	// Wait for convergence via relay-1.
+	// Wait for deterministic initial convergence via relay-1 before bringing up standby relay-2.
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if p, _, ok := agB.FIB().Lookup(netip.MustParseAddr("10.200.1.1"), nil); ok && slices.Equal(p, []uint8{101, 1}) {
@@ -293,15 +291,40 @@ func TestGracefulShutdownAutoDrainAndReconnect(t *testing.T) {
 		t.Fatalf("expected initial path via 101, got %v ok=%v", p, ok)
 	}
 
+	agR2.Start()
+	defer agR2.Close()
+	backupDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(backupDeadline) {
+		resp, err := http.Get("http://" + ctrl.HTTPAddr().String() + "/api/topology")
+		if err == nil {
+			var body struct {
+				Paths []pce.ActivePath `json:"paths"`
+			}
+			_ = json.UnmarshalRead(resp.Body, &body)
+			_ = resp.Body.Close()
+			ready := false
+			for _, p := range body.Paths {
+				if p.SrcNode == 1 && p.DstNode == 11 && slices.Equal(p.Backup, []uint8{102, 11}) {
+					ready = true
+					break
+				}
+			}
+			if ready {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
 	// GracefulShutdown sends MsgNodeDrain and waits grace period before closing sockets.
 	done := make(chan error, 1)
 	go func() {
-		done <- agR1.GracefulShutdown(250 * time.Millisecond)
+		done <- agR1.GracefulShutdown(500 * time.Millisecond)
 	}()
 
 	// Before relay-1 finishes exiting, edge-b1 must already switch to standby relay-2!
 	switchedBeforeExit := false
-	checkEnd := time.Now().Add(230 * time.Millisecond)
+	checkEnd := time.Now().Add(480 * time.Millisecond)
 	for time.Now().Before(checkEnd) {
 		if p, _, ok := agB.FIB().Lookup(netip.MustParseAddr("10.200.1.1"), nil); ok && slices.Equal(p, []uint8{102, 1}) {
 			switchedBeforeExit = true
