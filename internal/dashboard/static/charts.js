@@ -47,11 +47,17 @@ export function renderLineChart(container, { series, formatY, emptyText }) {
   if (maxV <= 0) maxV = 1;
   else maxV *= 1.12;
 
-  const W = 420;
-  const H = 145;
-  const padL = 50;
-  const padR = 10;
-  const padT = 10;
+  const yTicks = [0, 1, 2, 3].map((i) => {
+    const v = maxV * (i / 3);
+    return { i, v, label: formatY(v) };
+  });
+  const maxLabelLen = yTicks.reduce((m, tick) => Math.max(m, tick.label.length), 0);
+
+  const W = Math.max(360, Math.round((container.clientWidth || 460) - 20));
+  const H = 150;
+  const padL = Math.max(58, Math.ceil(maxLabelLen * 6.5) + 12);
+  const padR = 12;
+  const padT = 14;
   const padB = 22;
   const pw = W - padL - padR;
   const ph = H - padT - padB;
@@ -62,22 +68,20 @@ export function renderLineChart(container, { series, formatY, emptyText }) {
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
     class: "chart-svg",
-    preserveAspectRatio: "none",
+    preserveAspectRatio: "xMidYMid meet",
   });
 
   // Grid & Y labels
-  for (let i = 0; i <= 3; i++) {
-    const frac = i / 3;
-    const v = maxV * frac;
-    const y = yOf(v);
+  for (const tick of yTicks) {
+    const y = yOf(tick.v);
     svg.appendChild(svgEl("line", {
       x1: padL, x2: W - padR, y1: y, y2: y,
-      stroke: "var(--border)", "stroke-width": 1, "stroke-dasharray": i === 0 ? null : "2 3",
+      stroke: "var(--border)", "stroke-width": 1, "stroke-dasharray": tick.i === 0 ? null : "2 3",
     }));
     svg.appendChild(svgEl("text", {
-      x: padL - 6, y: y + 3,
-      fill: "var(--text-dim)", "font-size": 9, "font-family": "var(--mono)", "text-anchor": "end",
-    }, formatY(v)));
+      x: padL - 7, y: y + 3.5,
+      fill: "var(--text-dim)", "font-size": 10, "font-family": "var(--mono)", "text-anchor": "end",
+    }, tick.label));
   }
 
   // X time labels

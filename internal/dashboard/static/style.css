@@ -469,7 +469,7 @@ html, body {
   cursor: pointer;
 }
 .seg button.active { background: var(--accent-soft); color: var(--accent); }
-.chart-svg { width: 100%; height: 145px; display: block; }
+.chart-svg { width: 100%; height: 150px; display: block; }
 .chart-legend {
   display: flex;
   flex-wrap: wrap;
