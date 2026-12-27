@@ -142,3 +142,7 @@ quiverctl topology --api unix:///run/quiver/ctrl.sock
 | [docs/BENCHMARK.md](./docs/BENCHMARK.md) | Data-plane throughput, CPU/PPS breakdowns, kernel WireGuard comparison, and control-plane scaling |
 | [SECURITY.md](./SECURITY.md) | Cryptographic design, trust boundaries, DoS limits, revocation, and known limitations |
 | [deploy/example/](./deploy/example/) | Example configs and hardened systemd units for controller, edge, and relay nodes |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
