@@ -27,10 +27,10 @@ type Rule struct {
 	Name           string `json:"name,omitempty"`
 	Listen         string `json:"listen"`
 	Target         string `json:"target"`
-	Proto          string `json:"proto,omitempty"`            // "tcp", "udp", or "tcp+udp" (default)
-	IdleTimeoutSec int    `json:"idle_timeout_sec,omitzero"`  // UDP idle timeout (default 300s)
-	MaxTCPConns    int    `json:"max_tcp_conns,omitzero"`     // Concurrent TCP limit (default 2048)
-	MaxUDPSessions int    `json:"max_udp_sessions,omitzero"`  // Active UDP session limit (default 512)
+	Proto          string `json:"proto,omitempty"`           // "tcp", "udp", or "tcp+udp" (default)
+	IdleTimeoutSec int    `json:"idle_timeout_sec,omitzero"` // UDP idle timeout (default 300s)
+	MaxTCPConns    int    `json:"max_tcp_conns,omitzero"`    // Concurrent TCP limit (default 2048)
+	MaxUDPSessions int    `json:"max_udp_sessions,omitzero"` // Active UDP session limit (default 512)
 }
 
 type tcpForwarder struct {

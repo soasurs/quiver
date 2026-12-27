@@ -106,10 +106,10 @@ func TestLookupScalableTable1000Routes(t *testing.T) {
 	}
 
 	checks := []struct {
-		ip       string
-		want     []uint8
-		upFn     func(uint8) bool
-		wantBkp  bool
+		ip      string
+		want    []uint8
+		upFn    func(uint8) bool
+		wantBkp bool
 	}{
 		{"10.200.4.42", []uint8{101, 42}, nil, false},
 		{"10.200.4.42", []uint8{102, 42}, func(id uint8) bool { return id != 101 }, true},

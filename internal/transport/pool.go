@@ -95,23 +95,23 @@ func splitPeerEndpoints(pi control.PeerInfo) (epV4, epV6 string) {
 
 // Config configures a node's PeerPool.
 type Config struct {
-	NodeID        uint8
-	ListenAddr    string
-	FWMark        int
+	NodeID         uint8
+	ListenAddr     string
+	FWMark         int
 	CAPEM          []byte
 	CertPEM        []byte
 	KeyPEM         []byte
 	RevokedSerials []string
 	ProbeInterval  time.Duration
-	ProbeTimeout  time.Duration
-	MissLimit     int
-	ProbeWindow   time.Duration
-	RekeyInterval time.Duration
-	IdleTimeout   time.Duration
-	Logger        *slog.Logger
-	OnData        func(fromPeer uint8, frame []byte)
-	OnDataBatch   func(bufs [][]byte, plainLens []int, fromPeers []uint8, fwdOut *[]TxItem)
-	OnLinkChange  func(peerID uint8, up bool)
+	ProbeTimeout   time.Duration
+	MissLimit      int
+	ProbeWindow    time.Duration
+	RekeyInterval  time.Duration
+	IdleTimeout    time.Duration
+	Logger         *slog.Logger
+	OnData         func(fromPeer uint8, frame []byte)
+	OnDataBatch    func(bufs [][]byte, plainLens []int, fromPeers []uint8, fwdOut *[]TxItem)
+	OnLinkChange   func(peerID uint8, up bool)
 }
 
 // PeerPool multiplexes authenticated AES-256-GCM peer sessions over a single UDP socket,

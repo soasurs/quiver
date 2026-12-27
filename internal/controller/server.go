@@ -282,14 +282,14 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:      opts,
-		logger:    logger,
-		engine:    engine,
-		listener:  ln,
-		udpConn:   udpConn,
-		transport: tr,
-		ctx:       ctx,
-		cancel:    cancel,
+		opts:        opts,
+		logger:      logger,
+		engine:      engine,
+		listener:    ln,
+		udpConn:     udpConn,
+		transport:   tr,
+		ctx:         ctx,
+		cancel:      cancel,
 		startedAt:   time.Now(),
 		recompute:   make(chan struct{}, 1),
 		peerSyncCh:  make(chan struct{}, 1),

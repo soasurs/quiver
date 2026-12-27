@@ -386,12 +386,12 @@ func reconstructHopPath(res *hopDPResult, src, dst uint8, maxHops int) ([]uint8,
 
 // Engine holds the global network graph and computes symmetric primary/backup paths.
 type Engine struct {
-	mu           sync.Mutex
-	policy       Policy
-	nodes        map[uint8]*NodeSpec
-	allowed      map[pairKey]LinkSpec
-	pathPolicies map[pairKey]PathPolicy
-	links        map[edgeKey]control.LinkMetrics
+	mu                 sync.Mutex
+	policy             Policy
+	nodes              map[uint8]*NodeSpec
+	allowed            map[pairKey]LinkSpec
+	pathPolicies       map[pairKey]PathPolicy
+	links              map[edgeKey]control.LinkMetrics
 	linkFamilies       map[pairKey]*linkFamilyState
 	pairs              map[pairKey]*pairState
 	events             []RouteEvent
@@ -440,11 +440,11 @@ func NewEngine(policy Policy) *Engine {
 		policy.HoldDown = def.HoldDown
 	}
 	return &Engine{
-		policy:       policy,
-		nodes:        make(map[uint8]*NodeSpec),
-		allowed:      make(map[pairKey]LinkSpec),
-		pathPolicies: make(map[pairKey]PathPolicy),
-		links:        make(map[edgeKey]control.LinkMetrics),
+		policy:             policy,
+		nodes:              make(map[uint8]*NodeSpec),
+		allowed:            make(map[pairKey]LinkSpec),
+		pathPolicies:       make(map[pairKey]PathPolicy),
+		links:              make(map[edgeKey]control.LinkMetrics),
 		linkFamilies:       make(map[pairKey]*linkFamilyState),
 		pairs:              make(map[pairKey]*pairState),
 		autoDrained:        make(map[uint8]bool),

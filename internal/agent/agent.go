@@ -119,16 +119,16 @@ func New(opts Options) (*Agent, error) {
 	}
 
 	pool, err := transport.NewPeerPool(transport.Config{
-		NodeID:        cfg.NodeID,
-		ListenAddr:    cfg.ListenAddr,
-		FWMark:        cfg.FWMark,
+		NodeID:         cfg.NodeID,
+		ListenAddr:     cfg.ListenAddr,
+		FWMark:         cfg.FWMark,
 		CAPEM:          opts.CAPEM,
 		CertPEM:        opts.CertPEM,
 		KeyPEM:         opts.KeyPEM,
 		RevokedSerials: cfg.RevokedSerials,
 		ProbeInterval:  cfg.probeInterval(),
-		Logger:        logger.With("component", "pool"),
-		OnDataBatch:   a.handleIncomingBatch,
+		Logger:         logger.With("component", "pool"),
+		OnDataBatch:    a.handleIncomingBatch,
 		OnLinkChange: func(peerID uint8, up bool) {
 			logger.Info("link state changed", "peer", peerID, "up", up)
 			select {

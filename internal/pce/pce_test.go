@@ -798,7 +798,7 @@ func TestTailAndJitterCost(t *testing.T) {
 			e.UpdateLinkReport(1, []control.LinkMetrics{{PeerID: 8, Family: fam, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
 			e.UpdateLinkReport(8, []control.LinkMetrics{{PeerID: 1, Family: fam, Up: true, RTTP50Ms: p50, RTTP95Ms: p95, JitterMs: jit}})
 		}
-		setDual(control.LinkFamilyV6, 148, 228, 25) // 148 + 40 + 25 = 213
+		setDual(control.LinkFamilyV6, 148, 228, 25)  // 148 + 40 + 25 = 213
 		setDual(control.LinkFamilyV4, 188, 189, 0.3) // 188 + 0.5 + 0.3 = 188.8
 
 		e.ComputeAll(time.Unix(10200, 0))

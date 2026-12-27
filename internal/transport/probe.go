@@ -33,13 +33,13 @@ type probeTracker struct {
 	consecMisses int
 	nextSeq      uint32
 	pending      map[uint32]time.Time
-	samples     []probeSample
-	_           cpu.CacheLinePad
-	txBytes     atomic.Uint64
-	_           cpu.CacheLinePad
-	rxBytes     atomic.Uint64
-	_           cpu.CacheLinePad
-	lastRateAt  time.Time
+	samples      []probeSample
+	_            cpu.CacheLinePad
+	txBytes      atomic.Uint64
+	_            cpu.CacheLinePad
+	rxBytes      atomic.Uint64
+	_            cpu.CacheLinePad
+	lastRateAt   time.Time
 	lastTxBytes  uint64
 	lastRxBytes  uint64
 	txBps        uint64

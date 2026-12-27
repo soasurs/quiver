@@ -320,20 +320,20 @@ type tcpFlowKey struct {
 }
 
 type tcpMeta struct {
-	key        tcpFlowKey
-	isV4       bool
-	ipHdrLen   int
-	tcpHdrLen  int
-	payOff     int
-	payLen     int
-	tosOrTC    uint8
-	ttlOrHop   uint8
-	df         bool
-	ipv4ID     uint16
-	seq        uint32
-	ack        uint32
-	window     uint16
-	flags      uint8
+	key       tcpFlowKey
+	isV4      bool
+	ipHdrLen  int
+	tcpHdrLen int
+	payOff    int
+	payLen    int
+	tosOrTC   uint8
+	ttlOrHop  uint8
+	df        bool
+	ipv4ID    uint16
+	seq       uint32
+	ack       uint32
+	window    uint16
+	flags     uint8
 }
 
 func parseCoalesceableTCP(ip []byte) (tcpMeta, bool) {
