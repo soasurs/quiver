@@ -64,5 +64,5 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	logger.Info("shutting down", "signal", sig.String())
-	_ = ag.Close()
+	_ = ag.GracefulShutdown(0)
 }

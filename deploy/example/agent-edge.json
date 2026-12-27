@@ -15,7 +15,8 @@
   "key_path": "/etc/quiver/edge-b1.key",
   "fib_cache_path": "/var/lib/quiver/fib_cache.json",
   "report_interval_sec": 5,
-  "probe_interval_ms": 500,
+  "probe_interval_ms": 250,
+  "shutdown_drain_ms": 500,
   "tun": {
     "enabled": true,
     "name": "qv0",

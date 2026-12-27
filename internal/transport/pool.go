@@ -160,7 +160,7 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		cfg.ListenAddr = "0.0.0.0:0"
 	}
 	if cfg.ProbeInterval <= 0 {
-		cfg.ProbeInterval = 500 * time.Millisecond
+		cfg.ProbeInterval = 250 * time.Millisecond
 	}
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = 3 * cfg.ProbeInterval

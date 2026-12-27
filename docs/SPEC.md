@@ -119,9 +119,11 @@ Total outer encapsulation overhead per `DATA` packet:
   - Relay nodes optionally run a batched, lock-free UDP forwarder (`control_relay`, default `:9443`) forwarding encrypted QUIC control packets to the controller. TLS 1.3 mTLS remains strictly end-to-end.
   - Control sockets set `SO_PRIORITY=6` and `DSCP CS6` (`IP_TOS`/`IPV6_TCLASS = 0xc0`) to prioritize control traffic in Linux `fq` Band 0.
   - Domestic agents configure `controller_addrs` (ordered failover list: primary relay → backup relay → direct fallback).
-- **Probing:**
-  - Every `500 ms` per peer link (both `v4` and `v6` independently), transmit `PROBE_REQ`.
-  - `5` consecutive missed probes (`~2.5s` default, configurable `MissLimit`) flip the link `DOWN` locally, trigger immediate `backup_path` Fast Reroute (or alternate address-family failover), and send an urgent `link_report` to the controller.
+- **Probing & Failure Correlation:**
+  - Every `250 ms` per peer link (both `v4` and `v6` independently; configurable `probe_interval_ms`), transmit `PROBE_REQ` with `ProbeTimeout = 3 × interval` (`750 ms` default).
+  - `5` consecutive missed probes (`~1.75–2.0s` default, configurable `MissLimit`) flip the link `DOWN` locally, trigger immediate `backup_path` Fast Reroute (or alternate address-family failover), and send an urgent `link_report` to the controller.
+  - **Suspected-Down Node Correlation:** When a node's links are reported down by `≥ 2` distinct neighbors within `10s`, or by `≥ 1` neighbor while its control-plane session is offline (after having been online), the PCE temporarily treats the node as *suspected down* (`15s` TTL, cleared immediately by a live report or re-registration) and shifts traffic off it in one pass, avoiding intermediate "half-dead node" detours while preserving Fail-Static (control-plane disconnect alone with zero down reports never evicts a node).
+  - **Graceful Shutdown Auto-Drain:** On `SIGTERM`/`SIGINT`, `quiverd` sends `node_drain` (`drain=true`) to the controller and waits `shutdown_drain_ms` (`500 ms` default; `< 0` disables) before closing sockets so planned restarts shift traffic cleanly with near-zero packet loss. Auto-drain is cleared automatically upon re-registration and never overrides a manual operator drain.
   - `30s` sliding window computes `rtt_p50_ms`, `rtt_p95_ms`, `jitter_ms`, `loss_pct`, `tx_bps`, and `rx_bps`.
 
 ---

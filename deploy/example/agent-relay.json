@@ -10,7 +10,8 @@
   "cert_path": "/etc/quiver/relay-1.pem",
   "key_path": "/etc/quiver/relay-1.key",
   "report_interval_sec": 5,
-  "probe_interval_ms": 500,
+  "probe_interval_ms": 250,
+  "shutdown_drain_ms": 500,
   "tun": {
     "enabled": false
   },

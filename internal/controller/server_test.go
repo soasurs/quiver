@@ -382,6 +382,22 @@ func TestControllerSecurityHardening(t *testing.T) {
 			t.Fatal("expected self MsgNodeDrain to drain node 2")
 		}
 	}
+	// Agent can clear its own auto-drain, but cannot clear a manual operator drain.
+	_ = control.WriteMessage(stream2, control.MsgNodeDrain, control.NodeDrain{NodeID: 2, Drain: false, Reason: "back"})
+	time.Sleep(100 * time.Millisecond)
+	for _, n := range srv.engine.SnapshotNodes() {
+		if n.NodeID == 2 && n.Drain {
+			t.Fatal("expected self auto-undrain to clear node 2 auto-drain")
+		}
+	}
+	srv.SetDrain(2, true, "operator hold")
+	_ = control.WriteMessage(stream2, control.MsgNodeDrain, control.NodeDrain{NodeID: 2, Drain: false, Reason: "try override"})
+	time.Sleep(100 * time.Millisecond)
+	for _, n := range srv.engine.SnapshotNodes() {
+		if n.NodeID == 2 && !n.Drain {
+			t.Fatal("agent must not clear manual operator drain")
+		}
+	}
 	_ = c1
 	_ = k1
 

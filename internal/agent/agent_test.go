@@ -2,6 +2,8 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json/v2"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -196,5 +198,158 @@ func TestEndToEndMultiHopAndFailover(t *testing.T) {
 	}
 	if !delivered {
 		t.Fatal("failed to deliver packet after relay-1 failover to relay-2")
+	}
+}
+
+func TestGracefulShutdownAutoDrainAndReconnect(t *testing.T) {
+	caCert, caKey, err := pki.GenerateCA("Quiver Drain E2E", 0)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	ctrlCert, ctrlKey, err := pki.IssueControllerCert(caCert, caKey, []string{"localhost"}, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, 0)
+	if err != nil {
+		t.Fatalf("IssueControllerCert: %v", err)
+	}
+	ctrl, err := controller.NewServer(controller.ServerOptions{
+		ListenAddr: "127.0.0.1:0",
+		HTTPAddr:   "127.0.0.1:0",
+		CAPEM:      caCert,
+		CertPEM:    ctrlCert,
+		KeyPEM:     ctrlKey,
+		Warmup:     100 * time.Millisecond,
+		Policy:     pce.DefaultPolicy(),
+		Nodes: []pce.NodeSpec{
+			{NodeID: 11, Name: "edge-b1", Role: control.RoleDomestic, Prefixes: []string{"10.200.11.0/24"}},
+			{NodeID: 101, Name: "relay-1", Role: control.RoleRelay},
+			{NodeID: 102, Name: "relay-2", Role: control.RoleRelay, Standby: true},
+			{NodeID: 1, Name: "edge-a1", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}},
+		},
+		AllowedLinks: []pce.LinkSpec{
+			{Dialer: 11, Listener: 101},
+			{Dialer: 11, Listener: 102},
+			{Dialer: 101, Listener: 1},
+			{Dialer: 102, Listener: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctrl.Start()
+	defer ctrl.Close()
+
+	dir := t.TempDir()
+	newAgent := func(id uint8, name string, role control.Role, prefixes []string, dev tun.Device) *Agent {
+		t.Helper()
+		nc, nk, err := pki.IssueNodeCert(caCert, caKey, id, name, 0)
+		if err != nil {
+			t.Fatalf("IssueNodeCert %d: %v", id, err)
+		}
+		a, err := New(Options{
+			Config: Config{
+				NodeID:            id,
+				Name:              name,
+				Role:              role,
+				ListenAddr:        "127.0.0.1:0",
+				Prefixes:          prefixes,
+				ControllerAddrs:   []string{ctrl.ListenAddr().String()},
+				ControllerDNS:     pki.ControllerDNSName,
+				FIBCachePath:      filepath.Join(dir, name+".fib.json"),
+				ReportIntervalSec: 1,
+				ProbeIntervalMs:   100,
+			},
+			CAPEM:   caCert,
+			CertPEM: nc,
+			KeyPEM:  nk,
+			TUN:     dev,
+		})
+		if err != nil {
+			t.Fatalf("New agent %s: %v", name, err)
+		}
+		a.cfg.PublicEndpoint = a.LocalDataAddr().String()
+		return a
+	}
+
+	agR1 := newAgent(101, "relay-1", control.RoleRelay, nil, nil)
+	agR2 := newAgent(102, "relay-2", control.RoleRelay, nil, nil)
+	agA := newAgent(1, "edge-a1", control.RoleOversea, []string{"10.200.1.0/24"}, tun.NewChannelDevice("qv-da", 1300))
+	agB := newAgent(11, "edge-b1", control.RoleDomestic, []string{"10.200.11.0/24"}, tun.NewChannelDevice("qv-db", 1300))
+	agR1.Start()
+	agR2.Start()
+	agA.Start()
+	agB.Start()
+	defer agB.Close()
+	defer agA.Close()
+	defer agR2.Close()
+
+	// Wait for convergence via relay-1.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if p, _, ok := agB.FIB().Lookup(netip.MustParseAddr("10.200.1.1"), nil); ok && slices.Equal(p, []uint8{101, 1}) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if p, _, ok := agB.FIB().Lookup(netip.MustParseAddr("10.200.1.1"), nil); !ok || !slices.Equal(p, []uint8{101, 1}) {
+		t.Fatalf("expected initial path via 101, got %v ok=%v", p, ok)
+	}
+
+	// GracefulShutdown sends MsgNodeDrain and waits grace period before closing sockets.
+	done := make(chan error, 1)
+	go func() {
+		done <- agR1.GracefulShutdown(250 * time.Millisecond)
+	}()
+
+	// Before relay-1 finishes exiting, edge-b1 must already switch to standby relay-2!
+	switchedBeforeExit := false
+	checkEnd := time.Now().Add(230 * time.Millisecond)
+	for time.Now().Before(checkEnd) {
+		if p, _, ok := agB.FIB().Lookup(netip.MustParseAddr("10.200.1.1"), nil); ok && slices.Equal(p, []uint8{102, 1}) {
+			switchedBeforeExit = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("GracefulShutdown: %v", err)
+	}
+	if !switchedBeforeExit {
+		t.Fatal("expected edge-b1 to switch to relay-2 during relay-1 graceful shutdown drain window")
+	}
+
+	isDrained := func(id uint8) bool {
+		t.Helper()
+		resp, err := http.Get("http://" + ctrl.HTTPAddr().String() + "/api/topology")
+		if err != nil {
+			t.Fatalf("GET /api/topology: %v", err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Nodes []pce.NodeSpec `json:"nodes"`
+		}
+		if err := json.UnmarshalRead(resp.Body, &body); err != nil {
+			t.Fatalf("decode /api/topology: %v", err)
+		}
+		for _, n := range body.Nodes {
+			if n.NodeID == id {
+				return n.Drain
+			}
+		}
+		return false
+	}
+	if !isDrained(101) {
+		t.Fatal("expected relay-1 marked drained after GracefulShutdown")
+	}
+
+	// Starting a fresh relay-1 instance clears auto-drain on re-registration.
+	agR1New := newAgent(101, "relay-1", control.RoleRelay, nil, nil)
+	agR1New.Start()
+	defer agR1New.Close()
+
+	reRegDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(reRegDeadline) && isDrained(101) {
+		time.Sleep(30 * time.Millisecond)
+	}
+	if isDrained(101) {
+		t.Fatal("expected relay-1 auto-drain cleared after re-registration")
 	}
 }

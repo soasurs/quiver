@@ -399,6 +399,16 @@ func (s *Server) SetDrain(nodeID uint8, drain bool, reason string) bool {
 	return ok
 }
 
+// SetAutoDrain updates a node's drain flag on behalf of the agent itself (e.g. graceful shutdown).
+// Returns ok=false if the node is unknown or if undrain was refused due to a manual operator drain.
+func (s *Server) SetAutoDrain(nodeID uint8, drain bool, reason string) bool {
+	ok, changed := s.engine.SetAutoDrain(nodeID, drain, reason, time.Now())
+	if changed {
+		s.triggerRecompute()
+	}
+	return ok
+}
+
 func (s *Server) triggerRecompute() {
 	select {
 	case s.recompute <- struct{}{}:
@@ -508,6 +518,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 	s.mu.Lock()
 	prev := s.sessions[reg.NodeID]
 	s.sessions[reg.NodeID] = sess
+	s.engine.SetNodeOnline(reg.NodeID, true, time.Now())
 	delete(s.lastFIB, reg.NodeID)
 	if encPeers != nil {
 		s.lastPeers[reg.NodeID] = encPeers
@@ -544,7 +555,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 			if err != nil {
 				continue
 			}
-			changedUp := s.engine.UpdateLinkReport(reg.NodeID, rep.Links)
+			changedUp := s.engine.UpdateLinkReportAt(reg.NodeID, rep.Links, time.Now())
 			if changedUp {
 				s.triggerRecompute()
 			}
@@ -560,7 +571,9 @@ func (s *Server) handleConn(conn *quic.Conn) {
 					s.logger.Warn("rejected unauthorized node_drain", "from_node", reg.NodeID, "target_node", nd.NodeID)
 					continue
 				}
-				s.SetDrain(nd.NodeID, nd.Drain, nd.Reason)
+				if !s.SetAutoDrain(nd.NodeID, nd.Drain, nd.Reason) && !nd.Drain {
+					s.logger.Debug("ignored agent auto-undrain due to manual operator drain", "node_id", nd.NodeID)
+				}
 			}
 		}
 	}
@@ -573,6 +586,7 @@ func (s *Server) removeSession(sess *agentSession) {
 		delete(s.sessions, sess.nodeID)
 		delete(s.lastFIB, sess.nodeID)
 		delete(s.lastPeers, sess.nodeID)
+		s.engine.SetNodeOnline(sess.nodeID, false, time.Now())
 	}
 	s.mu.Unlock()
 	_ = sess.conn.CloseWithError(0, "disconnected")

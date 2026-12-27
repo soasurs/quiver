@@ -49,6 +49,7 @@ type Config struct {
 	FIBCachePath      string             `json:"fib_cache_path,omitempty"`
 	ReportIntervalSec int                `json:"report_interval_sec,omitzero"`
 	ProbeIntervalMs   int                `json:"probe_interval_ms,omitzero"`
+	ShutdownDrainMs   int                `json:"shutdown_drain_ms,omitzero"`
 	TUN               TUNConfig          `json:"tun"`
 	ControlRelay      ControlRelayConfig `json:"control_relay,omitzero"`
 	PortForwards      []forward.Rule     `json:"port_forwards,omitempty"`
@@ -90,6 +91,16 @@ func (c Config) reportInterval() time.Duration {
 func (c Config) probeInterval() time.Duration {
 	if c.ProbeIntervalMs > 0 {
 		return time.Duration(c.ProbeIntervalMs) * time.Millisecond
+	}
+	return 250 * time.Millisecond
+}
+
+func (c Config) shutdownDrainTimeout() time.Duration {
+	if c.ShutdownDrainMs < 0 {
+		return 0
+	}
+	if c.ShutdownDrainMs > 0 {
+		return time.Duration(c.ShutdownDrainMs) * time.Millisecond
 	}
 	return 500 * time.Millisecond
 }

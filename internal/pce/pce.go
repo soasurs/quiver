@@ -16,7 +16,11 @@ import (
 	"github.com/soasurs/quiver/internal/wire"
 )
 
-const MaxEvents = 200
+const (
+	MaxEvents            = 200
+	defaultSuspectWindow = 10 * time.Second
+	defaultSuspectTTL    = 15 * time.Second
+)
 
 // Policy tunes edge scoring, hard pruning, and anti-flapping hysteresis.
 type Policy struct {
@@ -222,6 +226,7 @@ type pceGraph struct {
 	nodeQuota [256]float64
 	blocked   [256]bool
 	standby   [256]bool
+	suspect   [256]bool
 	adj       [2][256][]graphEdge
 	edgeOK    [2][256][256]bool
 	edgeBase  [2][256][256]float64
@@ -387,9 +392,16 @@ type Engine struct {
 	allowed      map[pairKey]LinkSpec
 	pathPolicies map[pairKey]PathPolicy
 	links        map[edgeKey]control.LinkMetrics
-	linkFamilies map[pairKey]*linkFamilyState
-	pairs        map[pairKey]*pairState
-	events       []RouteEvent
+	linkFamilies       map[pairKey]*linkFamilyState
+	pairs              map[pairKey]*pairState
+	events             []RouteEvent
+	autoDrained        map[uint8]bool
+	onlineNodes        map[uint8]bool
+	everOnline         map[uint8]bool
+	recentDownByTarget map[uint8]map[uint8]time.Time
+	suspectUntil       map[uint8]time.Time
+	suspectNodes       []uint8
+	lastComputeNow     time.Time
 
 	// Reusable scratch buffers for zero-alloc flat-array hop-DP inside ComputeAll.
 	graph      pceGraph
@@ -433,9 +445,14 @@ func NewEngine(policy Policy) *Engine {
 		allowed:      make(map[pairKey]LinkSpec),
 		pathPolicies: make(map[pairKey]PathPolicy),
 		links:        make(map[edgeKey]control.LinkMetrics),
-		linkFamilies: make(map[pairKey]*linkFamilyState),
-		pairs:        make(map[pairKey]*pairState),
-		dpCache:      make(map[dpCacheKey]*hopDPResult, 16),
+		linkFamilies:       make(map[pairKey]*linkFamilyState),
+		pairs:              make(map[pairKey]*pairState),
+		autoDrained:        make(map[uint8]bool),
+		onlineNodes:        make(map[uint8]bool),
+		everOnline:         make(map[uint8]bool),
+		recentDownByTarget: make(map[uint8]map[uint8]time.Time),
+		suspectUntil:       make(map[uint8]time.Time),
+		dpCache:            make(map[dpCacheKey]*hopDPResult, 16),
 	}
 }
 
@@ -620,7 +637,7 @@ func (e *Engine) SnapshotPathPolicies() []PathPolicy {
 	return out
 }
 
-// SetDrain marks a node drained or active for graceful maintenance.
+// SetDrain marks a node drained or active for graceful maintenance (manual operator override).
 func (e *Engine) SetDrain(nodeID uint8, drain bool, reason string, now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -628,6 +645,7 @@ func (e *Engine) SetDrain(nodeID uint8, drain bool, reason string, now time.Time
 	if !ok {
 		return false
 	}
+	delete(e.autoDrained, nodeID)
 	if n.Drain == drain {
 		return true
 	}
@@ -648,11 +666,164 @@ func (e *Engine) SetDrain(nodeID uint8, drain bool, reason string, now time.Time
 	return true
 }
 
-// UpdateLinkReport stores the latest metrics reported by fromNode.
-// Returns changedUp=true if any link's Up/Down state flipped.
-func (e *Engine) UpdateLinkReport(fromNode uint8, metrics []control.LinkMetrics) (changedUp bool) {
+// SetAutoDrain updates a node's drain flag on behalf of the agent itself (e.g. graceful shutdown).
+// Auto-drain never steals ownership from or clears a manual operator drain.
+func (e *Engine) SetAutoDrain(nodeID uint8, drain bool, reason string, now time.Time) (ok bool, changed bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	n, exists := e.nodes[nodeID]
+	if !exists {
+		return false, false
+	}
+	if drain {
+		if n.Drain {
+			return true, false
+		}
+		n.Drain = true
+		e.autoDrained[nodeID] = true
+		msg := fmt.Sprintf("node %d (%s) drained (auto)", nodeID, n.Name)
+		if reason != "" {
+			msg += ": " + reason
+		}
+		e.recordEventLocked(RouteEvent{
+			Timestamp: now,
+			SrcNode:   nodeID,
+			Reason:    msg,
+		})
+		return true, true
+	}
+	if !n.Drain {
+		return true, false
+	}
+	if !e.autoDrained[nodeID] {
+		return false, false
+	}
+	n.Drain = false
+	delete(e.autoDrained, nodeID)
+	msg := fmt.Sprintf("node %d (%s) undrained (auto)", nodeID, n.Name)
+	if reason != "" {
+		msg += ": " + reason
+	}
+	e.recordEventLocked(RouteEvent{
+		Timestamp: now,
+		SrcNode:   nodeID,
+		Reason:    msg,
+	})
+	return true, true
+}
+
+func (e *Engine) pruneRecentDownLocked(target uint8, now time.Time) {
+	reporters := e.recentDownByTarget[target]
+	if len(reporters) == 0 {
+		return
+	}
+	cutoff := now.Add(-defaultSuspectWindow)
+	for reporter, at := range reporters {
+		if at.Before(cutoff) {
+			delete(reporters, reporter)
+		}
+	}
+	if len(reporters) == 0 {
+		delete(e.recentDownByTarget, target)
+	}
+}
+
+func (e *Engine) markSuspectLocked(target uint8, cnt int, now time.Time) bool {
+	newlySuspect := !now.Before(e.suspectUntil[target])
+	e.suspectUntil[target] = now.Add(defaultSuspectTTL)
+	if newlySuspect {
+		name := ""
+		if n := e.nodes[target]; n != nil {
+			name = n.Name
+		}
+		e.recordEventLocked(RouteEvent{
+			Timestamp: now,
+			SrcNode:   target,
+			Reason:    fmt.Sprintf("node %d (%s) suspected down (%d neighbor(s) reported link down)", target, name, cnt),
+		})
+	}
+	return true
+}
+
+// SetNodeOnline tracks control-plane session presence for auto-drain cleanup and
+// offline-correlated suspect-node detection. Disconnecting alone never evicts a node
+// (Fail-Static is preserved unless a neighbor also reports its data-plane link down).
+func (e *Engine) SetNodeOnline(nodeID uint8, online bool, now time.Time) (changed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.IsZero() {
+		now = e.lastComputeNow
+		if now.IsZero() {
+			now = time.Now()
+		}
+	}
+	if online {
+		e.everOnline[nodeID] = true
+		e.onlineNodes[nodeID] = true
+		if _, wasSuspect := e.suspectUntil[nodeID]; wasSuspect {
+			delete(e.suspectUntil, nodeID)
+			changed = true
+		}
+		delete(e.recentDownByTarget, nodeID)
+		if e.autoDrained[nodeID] {
+			delete(e.autoDrained, nodeID)
+			if n := e.nodes[nodeID]; n != nil && n.Drain {
+				n.Drain = false
+				e.recordEventLocked(RouteEvent{
+					Timestamp: now,
+					SrcNode:   nodeID,
+					Reason:    fmt.Sprintf("node %d (%s) undrained (auto): agent re-registered", nodeID, n.Name),
+				})
+				changed = true
+			}
+		}
+		return changed
+	}
+
+	e.onlineNodes[nodeID] = false
+	if e.everOnline[nodeID] {
+		e.pruneRecentDownLocked(nodeID, now)
+		if cnt := len(e.recentDownByTarget[nodeID]); cnt >= 1 {
+			return e.markSuspectLocked(nodeID, cnt, now)
+		}
+	}
+	return false
+}
+
+func (e *Engine) reporterSeesTargetUpLocked(fromNode, target uint8) bool {
+	for _, fam := range [2]string{control.LinkFamilyV4, control.LinkFamilyV6} {
+		if m, ok := e.links[edgeKey{from: fromNode, to: target, family: fam}]; ok && m.Up {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateLinkReport stores the latest metrics reported by fromNode using the engine's
+// last ComputeAll timestamp (or time.Now() if ComputeAll has not yet run).
+func (e *Engine) UpdateLinkReport(fromNode uint8, metrics []control.LinkMetrics) (changedUp bool) {
+	return e.UpdateLinkReportAt(fromNode, metrics, time.Time{})
+}
+
+// UpdateLinkReportAt stores the latest metrics reported by fromNode at timestamp now.
+// Returns changedUp=true if any link's Up/Down state or a node's suspect state changed.
+func (e *Engine) UpdateLinkReportAt(fromNode uint8, metrics []control.LinkMetrics, now time.Time) (changedUp bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.IsZero() {
+		now = e.lastComputeNow
+		if now.IsZero() {
+			now = time.Now()
+		}
+	}
+
+	if _, wasSuspect := e.suspectUntil[fromNode]; wasSuspect {
+		delete(e.suspectUntil, fromNode)
+		changedUp = true
+	}
+	delete(e.recentDownByTarget, fromNode)
+
+	var downTargets []uint8
 	for _, m := range metrics {
 		m.Family = normFamily(m.Family)
 		key := edgeKey{from: fromNode, to: m.PeerID, family: m.Family}
@@ -661,6 +832,41 @@ func (e *Engine) UpdateLinkReport(fromNode uint8, metrics []control.LinkMetrics)
 			changedUp = true
 		}
 		e.links[key] = m
+		if m.Up {
+			if reporters := e.recentDownByTarget[m.PeerID]; reporters != nil {
+				delete(reporters, fromNode)
+				if len(reporters) == 0 {
+					delete(e.recentDownByTarget, m.PeerID)
+				}
+			}
+			if _, wasSuspect := e.suspectUntil[m.PeerID]; wasSuspect {
+				delete(e.suspectUntil, m.PeerID)
+				changedUp = true
+			}
+		} else if exists && prev.Up {
+			if !slices.Contains(downTargets, m.PeerID) {
+				downTargets = append(downTargets, m.PeerID)
+			}
+		}
+	}
+
+	for _, target := range downTargets {
+		if e.reporterSeesTargetUpLocked(fromNode, target) {
+			continue
+		}
+		reporters := e.recentDownByTarget[target]
+		if reporters == nil {
+			reporters = make(map[uint8]time.Time)
+			e.recentDownByTarget[target] = reporters
+		}
+		reporters[fromNode] = now
+		e.pruneRecentDownLocked(target, now)
+		cnt := len(e.recentDownByTarget[target])
+		if cnt >= 2 || (cnt >= 1 && e.everOnline[target] && !e.onlineNodes[target]) {
+			if e.markSuspectLocked(target, cnt, now) {
+				changedUp = true
+			}
+		}
 	}
 	return changedUp
 }
@@ -1147,7 +1353,7 @@ func (e *Engine) pathSatisfiesPolicyLocked(path []uint8, pp *PathPolicy) bool {
 	return viaIdx == len(pp.Via)
 }
 
-func (e *Engine) buildGraphLocked() {
+func (e *Engine) buildGraphLocked(now time.Time) {
 	g := &e.graph
 	for _, u := range e.graphNodes {
 		for lm := range 2 {
@@ -1162,9 +1368,11 @@ func (e *Engine) buildGraphLocked() {
 		g.nodeQuota[u] = 0
 		g.blocked[u] = false
 		g.standby[u] = false
+		g.suspect[u] = false
 	}
 
 	e.graphNodes = e.graphNodes[:0]
+	e.suspectNodes = e.suspectNodes[:0]
 	for id, n := range e.nodes {
 		e.graphNodes = append(e.graphNodes, id)
 		g.present[id] = true
@@ -1172,7 +1380,16 @@ func (e *Engine) buildGraphLocked() {
 		g.nodeQuota[id] = n.QuotaPenalty
 		g.blocked[id] = n.NoTransit || n.Drain
 		g.standby[id] = n.Standby
+		if until, ok := e.suspectUntil[id]; ok {
+			if now.Before(until) {
+				g.suspect[id] = true
+				e.suspectNodes = append(e.suspectNodes, id)
+			} else {
+				delete(e.suspectUntil, id)
+			}
+		}
 	}
+	slices.Sort(e.suspectNodes)
 
 	var pairs []pairKey
 	if len(e.allowed) > 0 {
@@ -1470,6 +1687,18 @@ func (e *Engine) pathUsesStandbyFastLocked(path []uint8) bool {
 	return false
 }
 
+func (e *Engine) pathUsesSuspectFastLocked(path []uint8) bool {
+	if len(path) <= 1 || len(e.suspectNodes) == 0 {
+		return false
+	}
+	for _, hop := range path[:len(path)-1] {
+		if e.graph.suspect[hop] {
+			return true
+		}
+	}
+	return false
+}
+
 func reversePath(srcID uint8, forward []uint8) []uint8 {
 	// forward is [hop1, hop2, ..., dst]; reverse from dst back to src is [..., hop2, hop1, src].
 	if len(forward) == 0 {
@@ -1501,11 +1730,13 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 	for _, id := range edgeIDs {
 		fibs[id] = nil
 	}
+	e.lastComputeNow = now
 	newEvents := e.recomputeLinkFamiliesLocked(now)
-	e.buildGraphLocked()
+	e.buildGraphLocked(now)
 
 	var exclBuf [wire.MaxHops]uint8
 	var firstHopBuf [1]uint8
+	var suspectExclBuf []uint8
 
 	for i := range len(edgeIDs) {
 		a := edgeIDs[i]
@@ -1520,7 +1751,15 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 			if p, exists := e.pathPolicies[pk]; exists {
 				pp = &p
 			}
-			cand, candCost, candStandby, candRelaxedLoss, candCompliant, ok := e.computePolicyPathFastLocked(a, b, pp, nil, false)
+			var cand []uint8
+			var candCost float64
+			var candStandby, candRelaxedLoss, candCompliant, ok bool
+			if len(e.suspectNodes) > 0 {
+				cand, candCost, candStandby, candRelaxedLoss, candCompliant, ok = e.computePolicyPathFastLocked(a, b, pp, e.suspectNodes, false)
+			}
+			if !ok {
+				cand, candCost, candStandby, candRelaxedLoss, candCompliant, ok = e.computePolicyPathFastLocked(a, b, pp, nil, false)
+			}
 
 			st := e.pairs[pk]
 			if st == nil {
@@ -1548,9 +1787,14 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 				if pp != nil && pp.Mode == PathPolicyStrict && !curCompliant {
 					curOK = false
 				}
+				curUsesSuspect := e.pathUsesSuspectFastLocked(st.primary)
+				candUsesSuspect := e.pathUsesSuspectFastLocked(cand)
 				if !curOK {
 					selected = cand
 					switchReason = fmt.Sprintf("primary path failed, switched (cost=%.1f)", candCost)
+				} else if curUsesSuspect && !candUsesSuspect {
+					selected = cand
+					switchReason = fmt.Sprintf("primary transit node suspected down, switched (cost=%.1f)", candCost)
 				} else if slices.Equal(cand, st.primary) {
 					st.degradeSince = time.Time{}
 					st.degradeTarget = nil
@@ -1612,12 +1856,27 @@ func (e *Engine) ComputeAll(now time.Time) (map[uint8][]control.FibEntry, []Rout
 				}
 				if exclLen > 0 {
 					activeExcl := exclBuf[:exclLen]
-					candBackup, candCost, candStandby, _, _, bok := e.computePolicyPathFastLocked(a, b, pp, activeExcl, true)
+					computeBackup := func(excl []uint8) ([]uint8, float64, bool, bool) {
+						if len(e.suspectNodes) > 0 {
+							suspectExclBuf = append(suspectExclBuf[:0], excl...)
+							for _, sid := range e.suspectNodes {
+								if !slices.Contains(suspectExclBuf, sid) {
+									suspectExclBuf = append(suspectExclBuf, sid)
+								}
+							}
+							if bp, bc, bs, _, _, ok := e.computePolicyPathFastLocked(a, b, pp, suspectExclBuf, true); ok {
+								return bp, bc, bs, true
+							}
+						}
+						bp, bc, bs, _, _, ok := e.computePolicyPathFastLocked(a, b, pp, excl, true)
+						return bp, bc, bs, ok
+					}
+					candBackup, candCost, candStandby, bok := computeBackup(activeExcl)
 					if !bok && exclLen > 1 && (pp == nil || pp.Mode != PathPolicyStrict || !slices.Contains(pp.Via, st.primary[0])) {
 						// Fall back to excluding only the first hop.
 						firstHopBuf[0] = st.primary[0]
 						activeExcl = firstHopBuf[:]
-						candBackup, candCost, candStandby, _, _, bok = e.computePolicyPathFastLocked(a, b, pp, activeExcl, true)
+						candBackup, candCost, candStandby, bok = computeBackup(activeExcl)
 					}
 					backup = e.selectBackupWithHysteresisFastLocked(a, b, pp, activeExcl, st.backup, candBackup, candCost, candStandby, bok)
 				}
@@ -1691,6 +1950,9 @@ func (e *Engine) selectBackupWithHysteresisFastLocked(
 	oldStandby := e.pathUsesStandbyFastLocked(oldBackup)
 	oldCost, oldOK := e.evalPathFastLocked(a, b, oldBackup, false, true)
 	if !oldOK {
+		return candBackup
+	}
+	if e.pathUsesSuspectFastLocked(oldBackup) && !e.pathUsesSuspectFastLocked(candBackup) {
 		return candBackup
 	}
 	if oldStandby && !candStandby {

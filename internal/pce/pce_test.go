@@ -807,3 +807,279 @@ func TestTailAndJitterCost(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoDrainAndReconnect(t *testing.T) {
+	e := NewEngine(DefaultPolicy())
+	e.UpsertNode(NodeSpec{NodeID: 12, Name: "edge-b", Role: control.RoleDomestic, Prefixes: []string{"10.200.12.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 1, Name: "edge-a", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 101, Name: "relay-1", Role: control.RoleRelay})
+	e.UpsertNode(NodeSpec{NodeID: 102, Name: "relay-2", Role: control.RoleRelay, Standby: true})
+	e.SetAllowedLinks([]LinkSpec{
+		{Dialer: 12, Listener: 101},
+		{Dialer: 12, Listener: 102},
+		{Dialer: 101, Listener: 1},
+		{Dialer: 102, Listener: 1},
+	})
+	setLink := func(u, v uint8, rtt float64) {
+		e.UpdateLinkReport(u, []control.LinkMetrics{{PeerID: v, Up: true, RTTP50Ms: rtt}})
+		e.UpdateLinkReport(v, []control.LinkMetrics{{PeerID: u, Up: true, RTTP50Ms: rtt}})
+	}
+	setLink(12, 101, 5)
+	setLink(101, 1, 5)
+	setLink(12, 102, 5)
+	setLink(102, 1, 5)
+
+	now := time.Unix(20000, 0)
+	fibs, _ := e.ComputeAll(now)
+	if fe, ok := findEntry(fibs[12], "10.200.1.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 1}) {
+		t.Fatalf("expected initial path via 101, got %v ok=%v", fe.PrimaryPath, ok)
+	}
+
+	// Auto-drain shifts traffic immediately to standby 102.
+	if ok, changed := e.SetAutoDrain(101, true, "graceful shutdown", now); !ok || !changed {
+		t.Fatalf("expected SetAutoDrain true to change state: ok=%v changed=%v", ok, changed)
+	}
+	now = now.Add(time.Second)
+	fibs, _ = e.ComputeAll(now)
+	if fe, ok := findEntry(fibs[12], "10.200.1.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{102, 1}) {
+		t.Fatalf("expected auto-drained path via 102, got %v ok=%v", fe.PrimaryPath, ok)
+	}
+
+	// Re-registration automatically clears auto-drain.
+	if changed := e.SetNodeOnline(101, true, now.Add(time.Second)); !changed {
+		t.Fatal("expected SetNodeOnline(true) to clear auto-drain")
+	}
+	for _, n := range e.SnapshotNodes() {
+		if n.NodeID == 101 && n.Drain {
+			t.Fatal("expected node 101 drain cleared after re-registration")
+		}
+	}
+
+	// Manual operator drain takes ownership and cannot be cleared by agent or re-registration.
+	if !e.SetDrain(101, true, "manual maintenance", now) {
+		t.Fatal("SetDrain manual failed")
+	}
+	if ok, changed := e.SetAutoDrain(101, true, "graceful shutdown", now); !ok || changed {
+		t.Fatalf("auto-drain over manual drain must be no-op: ok=%v changed=%v", ok, changed)
+	}
+	if ok, changed := e.SetAutoDrain(101, false, "agent request", now); ok || changed {
+		t.Fatalf("agent auto-undrain must be rejected on manual drain: ok=%v changed=%v", ok, changed)
+	}
+	if changed := e.SetNodeOnline(101, true, now.Add(2*time.Second)); changed {
+		t.Fatal("re-registration must not clear manual operator drain")
+	}
+	for _, n := range e.SnapshotNodes() {
+		if n.NodeID == 101 && !n.Drain {
+			t.Fatal("expected manual drain to persist after auto-undrain and re-registration")
+		}
+	}
+
+	// Manual undrain clears it cleanly.
+	if !e.SetDrain(101, false, "done", now.Add(3*time.Second)) {
+		t.Fatal("manual undrain failed")
+	}
+	for _, n := range e.SnapshotNodes() {
+		if n.NodeID == 101 && n.Drain {
+			t.Fatal("expected node 101 undrained after manual undrain")
+		}
+	}
+
+	// Promoting an auto-drain to manual drain protects it from re-registration auto-clear.
+	e.SetAutoDrain(101, true, "graceful shutdown", now.Add(4*time.Second))
+	e.SetDrain(101, true, "operator hold", now.Add(5*time.Second))
+	if changed := e.SetNodeOnline(101, true, now.Add(6*time.Second)); changed {
+		t.Fatal("promoted manual drain must not be cleared by re-registration")
+	}
+}
+
+func TestSuspectedDeadNodeEviction(t *testing.T) {
+	build := func() (*Engine, time.Time) {
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 12, Name: "edge-b", Role: control.RoleDomestic, Prefixes: []string{"10.200.12.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "edge-a1", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 4, Name: "edge-a2", Role: control.RoleOversea, Prefixes: []string{"10.200.4.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 8, Name: "edge-a3", Role: control.RoleOversea, Prefixes: []string{"10.200.8.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 101, Name: "relay-1", Role: control.RoleRelay})
+		e.UpsertNode(NodeSpec{NodeID: 102, Name: "relay-2", Role: control.RoleRelay, Standby: true})
+		e.SetAllowedLinks([]LinkSpec{
+			{Dialer: 12, Listener: 101},
+			{Dialer: 12, Listener: 102},
+			{Dialer: 101, Listener: 1},
+			{Dialer: 101, Listener: 4},
+			{Dialer: 101, Listener: 8},
+			{Dialer: 102, Listener: 1},
+			{Dialer: 102, Listener: 4},
+			{Dialer: 102, Listener: 8},
+			{Dialer: 1, Listener: 4},
+			{Dialer: 1, Listener: 8},
+			{Dialer: 4, Listener: 8},
+		})
+		now := time.Unix(30000, 0)
+		for _, id := range []uint8{1, 4, 8, 12, 101, 102} {
+			e.SetNodeOnline(id, true, now)
+		}
+		set := func(u, v uint8, rtt float64) {
+			e.UpdateLinkReportAt(u, []control.LinkMetrics{{PeerID: v, Up: true, RTTP50Ms: rtt}}, now)
+			e.UpdateLinkReportAt(v, []control.LinkMetrics{{PeerID: u, Up: true, RTTP50Ms: rtt}}, now)
+		}
+		set(12, 101, 5)
+		set(12, 102, 5)
+		set(101, 1, 3)
+		set(101, 4, 40)
+		set(101, 8, 150)
+		set(102, 1, 5)
+		set(102, 4, 35)
+		set(102, 8, 155)
+		set(1, 4, 45)
+		set(1, 8, 145)
+		set(4, 8, 160)
+		e.ComputeAll(now)
+		return e, now
+	}
+
+	// 1. Single neighbor down while 101 is online -> NOT suspected (stays on 101 via detour).
+	{
+		e, now := build()
+		now = now.Add(time.Second)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		fibs, _ := e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.8.0/24"); !ok || !slices.Contains(fe.PrimaryPath, 101) {
+			t.Fatalf("single neighbor down while online must not suspect 101: got %v ok=%v", fe.PrimaryPath, ok)
+		}
+
+		// 2. Second neighbor down within window -> 101 suspected, all paths move off 101 to 102 immediately!
+		now = now.Add(200 * time.Millisecond)
+		if changed := e.UpdateLinkReportAt(1, []control.LinkMetrics{{PeerID: 101, Up: false}}, now); !changed {
+			t.Fatal("expected 2nd neighbor down to trigger changedUp")
+		}
+		fibs, _ = e.ComputeAll(now)
+		for _, dst := range []string{"10.200.1.0/24", "10.200.4.0/24", "10.200.8.0/24"} {
+			if fe, ok := findEntry(fibs[12], dst); !ok || slices.Contains(fe.PrimaryPath, 101) || !slices.Contains(fe.PrimaryPath, 102) {
+				t.Fatalf("expected %s to evacuate suspect 101 onto standby 102, got %v ok=%v", dst, fe.PrimaryPath, ok)
+			}
+		}
+
+		// 3. Suspect expires cleanly after defaultSuspectTTL; standby recovery waits for HoldDown + DegradeConfirm.
+		now = now.Add(defaultSuspectTTL + time.Second)
+		e.ComputeAll(now)
+		if len(e.suspectNodes) != 0 {
+			t.Fatalf("expected suspect list cleared after TTL, got %v", e.suspectNodes)
+		}
+		now = now.Add(61 * time.Second)
+		e.ComputeAll(now)
+		now = now.Add(31 * time.Second)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.4.0/24"); !ok || !slices.Contains(fe.PrimaryPath, 101) {
+			t.Fatalf("expected recovery back to 101 after TTL + HoldDown + DegradeConfirm, got %v ok=%v", fe.PrimaryPath, ok)
+		}
+	}
+
+	// 4. Control-plane disconnect alone (0 neighbor down) preserves Fail-Static.
+	{
+		e, now := build()
+		now = now.Add(time.Second)
+		if changed := e.SetNodeOnline(101, false, now); changed {
+			t.Fatal("offline alone with 0 down reports must not mark suspect (Fail-Static)")
+		}
+		fibs, _ := e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.1.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 1}) {
+			t.Fatalf("Fail-Static violated: got %v ok=%v", fe.PrimaryPath, ok)
+		}
+
+		// 1st neighbor down after offline -> immediately suspected.
+		now = now.Add(time.Second)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.1.0/24"); !ok || slices.Contains(fe.PrimaryPath, 101) {
+			t.Fatalf("expected offline + 1 neighbor down to evacuate 101, got %v ok=%v", fe.PrimaryPath, ok)
+		}
+	}
+
+	// 5. Reverse order: 1 neighbor down first, then SetNodeOnline(false) -> immediately suspected.
+	{
+		e, now := build()
+		now = now.Add(time.Second)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		now = now.Add(500 * time.Millisecond)
+		if changed := e.SetNodeOnline(101, false, now); !changed {
+			t.Fatal("expected offline after recent down report to mark suspect")
+		}
+		fibs, _ := e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.1.0/24"); !ok || slices.Contains(fe.PrimaryPath, 101) {
+			t.Fatalf("expected reverse-order offline+down to evacuate 101, got %v ok=%v", fe.PrimaryPath, ok)
+		}
+	}
+
+	// 6. Dual-stack single-family flap (v4 down, v6 up) does NOT trigger suspect.
+	{
+		e := NewEngine(DefaultPolicy())
+		e.UpsertNode(NodeSpec{NodeID: 1, Name: "a", Role: control.RoleOversea, Endpoint: "1.1.1.1:9444", EndpointV6: "[2001:db8::1]:9444", Prefixes: []string{"10.200.1.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 4, Name: "b", Role: control.RoleOversea, Endpoint: "4.4.4.4:9444", EndpointV6: "[2001:db8::4]:9444", Prefixes: []string{"10.200.4.0/24"}})
+		e.UpsertNode(NodeSpec{NodeID: 8, Name: "c", Role: control.RoleOversea, Endpoint: "8.8.8.8:9444", EndpointV6: "[2001:db8::8]:9444", Prefixes: []string{"10.200.8.0/24"}})
+		e.SetAllowedLinks([]LinkSpec{{Dialer: 1, Listener: 4}, {Dialer: 4, Listener: 8}, {Dialer: 1, Listener: 8}})
+		now := time.Unix(40000, 0)
+		for _, id := range []uint8{1, 4, 8} {
+			e.SetNodeOnline(id, true, now)
+		}
+		for _, p := range [][2]uint8{{1, 4}, {4, 8}, {1, 8}} {
+			for _, fam := range []string{control.LinkFamilyV4, control.LinkFamilyV6} {
+				e.UpdateLinkReportAt(p[0], []control.LinkMetrics{{PeerID: p[1], Family: fam, Up: true, RTTP50Ms: 10}}, now)
+				e.UpdateLinkReportAt(p[1], []control.LinkMetrics{{PeerID: p[0], Family: fam, Up: true, RTTP50Ms: 10}}, now)
+			}
+		}
+		e.ComputeAll(now)
+		now = now.Add(time.Second)
+		e.SetNodeOnline(4, false, now)
+		// Only v4 flips down while v6 stays up.
+		e.UpdateLinkReportAt(1, []control.LinkMetrics{
+			{PeerID: 4, Family: control.LinkFamilyV4, Up: false},
+			{PeerID: 4, Family: control.LinkFamilyV6, Up: true, RTTP50Ms: 10},
+		}, now)
+		e.ComputeAll(now)
+		for _, ev := range e.SnapshotEvents() {
+			if ev.SrcNode == 4 && len(ev.Reason) > 0 && slices.Contains([]byte(ev.Reason), 's') && ev.OldPath == nil && ev.NewPath == nil {
+				if bytesContains(ev.Reason, "suspected down") {
+					t.Fatalf("dual-stack single-family flap must not suspect node 4: %+v", ev)
+				}
+			}
+		}
+	}
+
+	// 7. Alive node sending a LinkReport immediately clears suspect; fallback keeps route when no non-suspect path exists.
+	{
+		e, now := build()
+		now = now.Add(time.Second)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		e.UpdateLinkReportAt(1, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		fibs, _ := e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.4.0/24"); !ok || slices.Contains(fe.PrimaryPath, 101) {
+			t.Fatalf("expected 101 suspected and avoided, got %v ok=%v", fe.PrimaryPath, ok)
+		}
+		now = now.Add(time.Second)
+		if changed := e.UpdateLinkReportAt(101, []control.LinkMetrics{{PeerID: 4, Up: true, RTTP50Ms: 40}}, now); !changed {
+			t.Fatal("expected alive report from 101 to clear suspect")
+		}
+		// Break 102 completely and re-suspect 101 via 1 & 8 -> 12->4 via 101 must remain reachable via fallback!
+		e.UpdateLinkReportAt(12, []control.LinkMetrics{{PeerID: 102, Up: false}}, now)
+		e.UpdateLinkReportAt(102, []control.LinkMetrics{{PeerID: 12, Up: false}}, now)
+		e.UpdateLinkReportAt(1, []control.LinkMetrics{{PeerID: 101, Up: true, RTTP50Ms: 3}}, now)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: true, RTTP50Ms: 150}}, now)
+		e.ComputeAll(now)
+		now = now.Add(time.Second)
+		e.UpdateLinkReportAt(1, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		e.UpdateLinkReportAt(8, []control.LinkMetrics{{PeerID: 101, Up: false}}, now)
+		fibs, _ = e.ComputeAll(now)
+		if fe, ok := findEntry(fibs[12], "10.200.4.0/24"); !ok || !slices.Equal(fe.PrimaryPath, []uint8{101, 4}) {
+			t.Fatalf("fallback when no non-suspect path exists must keep [101 4], got %v ok=%v", fe.PrimaryPath, ok)
+		}
+	}
+}
+
+func bytesContains(s, substr string) bool {
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}

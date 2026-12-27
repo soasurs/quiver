@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -34,23 +35,31 @@ type Options struct {
 	Logger  *slog.Logger
 }
 
+type drainRequest struct {
+	drain  bool
+	reason string
+	done   chan error
+}
+
 // Agent runs either as an Edge node (with TUN + source-routing FIB) or a Relay node (zero-TUN).
 type Agent struct {
-	cfg        Config
-	opts       Options
-	logger     *slog.Logger
-	fib        *fib.Store
-	pool       *transport.PeerPool
-	ctrlRelay  *transport.UDPRelay
-	fwd        *forward.Manager
-	tunDev     tun.Device
-	ownsTUN    bool
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	linkNotify  chan struct{}
-	rxLocalBufs [transport.MaxBatchSize][]byte
-	rxLocalSizes [transport.MaxBatchSize]int
+	cfg           Config
+	opts          Options
+	logger        *slog.Logger
+	fib           *fib.Store
+	pool          *transport.PeerPool
+	ctrlRelay     *transport.UDPRelay
+	fwd           *forward.Manager
+	tunDev        tun.Device
+	ownsTUN       bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	linkNotify    chan struct{}
+	drainCh       chan drainRequest
+	ctrlConnected atomic.Bool
+	rxLocalBufs   [transport.MaxBatchSize][]byte
+	rxLocalSizes  [transport.MaxBatchSize]int
 }
 
 // New constructs an Agent and prepares its QUIC peer pool and optional TUN device.
@@ -106,6 +115,7 @@ func New(opts Options) (*Agent, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 		linkNotify: make(chan struct{}, 1),
+		drainCh:    make(chan drainRequest, 1),
 	}
 
 	pool, err := transport.NewPeerPool(transport.Config{
@@ -217,6 +227,57 @@ func (a *Agent) Start() {
 	if len(a.cfg.controllerAddrs()) > 0 {
 		a.wg.Go(a.controlLoop)
 	}
+}
+
+// GracefulShutdown notifies the controller to auto-drain this node and waits for
+// traffic to shift off it before closing data-plane sockets.
+// Passing grace <= 0 uses Config.shutdownDrainTimeout().
+func (a *Agent) GracefulShutdown(grace time.Duration) error {
+	if grace <= 0 {
+		grace = a.cfg.shutdownDrainTimeout()
+	}
+	if len(a.cfg.controllerAddrs()) > 0 && grace > 0 && a.ctrlConnected.Load() {
+		req := drainRequest{
+			drain:  true,
+			reason: "graceful shutdown",
+			done:   make(chan error, 1),
+		}
+		enqTimer := time.NewTimer(200 * time.Millisecond)
+		enqueued := false
+		select {
+		case a.drainCh <- req:
+			enqueued = true
+		case <-enqTimer.C:
+		case <-a.ctx.Done():
+		}
+		enqTimer.Stop()
+
+		if enqueued {
+			waitTimer := time.NewTimer(min(grace, 500*time.Millisecond))
+			var sendErr error
+			sent := false
+			select {
+			case sendErr = <-req.done:
+				sent = sendErr == nil
+			case <-waitTimer.C:
+			case <-a.ctx.Done():
+			}
+			waitTimer.Stop()
+
+			if sent {
+				a.logger.Info("graceful shutdown drain sent, waiting for traffic shift", "grace", grace)
+				t := time.NewTimer(grace)
+				select {
+				case <-t.C:
+				case <-a.ctx.Done():
+					t.Stop()
+				}
+			} else if sendErr != nil {
+				a.logger.Debug("graceful shutdown drain send failed", "err", sendErr)
+			}
+		}
+	}
+	return a.Close()
 }
 
 // Close shuts down the agent, port forwarders, control relay, peer pool, and TUN device.
@@ -549,6 +610,8 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 	}
 	a.pool.SyncPeers(resp.Peers)
 	a.logger.Info("registered with controller", "addr", ctrlAddr, "peers", len(resp.Peers), "epoch", resp.Epoch)
+	a.ctrlConnected.Store(true)
+	defer a.ctrlConnected.Store(false)
 
 	sCtx, sCancel := context.WithCancel(a.ctx)
 	defer sCancel()
@@ -584,6 +647,17 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			select {
 			case <-sCtx.Done():
 				return
+			case req := <-a.drainCh:
+				err := control.WriteMessage(stream, control.MsgNodeDrain, control.NodeDrain{
+					NodeID: a.cfg.NodeID,
+					Drain:  req.drain,
+					Reason: req.reason,
+				})
+				req.done <- err
+				if err != nil {
+					sCancel()
+					return
+				}
 			case ep := <-ackCh:
 				if err := control.WriteMessage(stream, control.MsgFibAck, control.FibAck{NodeID: a.cfg.NodeID, Epoch: ep}); err != nil {
 					sCancel()
