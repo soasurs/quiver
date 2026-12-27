@@ -40,6 +40,7 @@ type Manager struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	dialer    net.Dialer
 	tcpFwds   []*tcpForwarder
 	udpRelays []*transport.UDPRelay
 }
@@ -54,6 +55,7 @@ func NewManager(rules []Rule, fwmark int, logger *slog.Logger) (*Manager, error)
 		logger: logger,
 		ctx:    ctx,
 		cancel: cancel,
+		dialer: net.Dialer{Timeout: tcpDialTimeout, KeepAlive: tcpKeepAlive},
 	}
 
 	cleanup := func() {
@@ -191,8 +193,7 @@ func (m *Manager) pipeTCP(client net.Conn, rule Rule) {
 	defer client.Close()
 	tuneTCP(client)
 
-	dialer := &net.Dialer{Timeout: tcpDialTimeout, KeepAlive: tcpKeepAlive}
-	upstream, err := dialer.DialContext(m.ctx, "tcp", rule.Target)
+	upstream, err := m.dialer.DialContext(m.ctx, "tcp", rule.Target)
 	if err != nil {
 		if m.ctx.Err() == nil {
 			m.logger.Debug("TCP dial target failed", "name", rule.Name, "target", rule.Target, "err", err)

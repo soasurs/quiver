@@ -12,8 +12,13 @@ import (
 
 const udpSocketBufSize = 4 * 1024 * 1024
 
-// ListenUDP binds a UDP socket with optional Linux SO_MARK (fwmark) and enlarged buffers.
+// ListenUDP binds a UDP socket with optional Linux SO_MARK (fwmark) and default enlarged buffers.
 func ListenUDP(addr string, fwmark int) (*net.UDPConn, error) {
+	return ListenUDPWithBuf(addr, fwmark, udpSocketBufSize)
+}
+
+// ListenUDPWithBuf binds a UDP socket with optional Linux SO_MARK (fwmark) and custom SO_RCVBUF/SO_SNDBUF.
+func ListenUDPWithBuf(addr string, fwmark int, bufSize int) (*net.UDPConn, error) {
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
@@ -24,8 +29,10 @@ func ListenUDP(addr string, fwmark int) (*net.UDPConn, error) {
 						return
 					}
 				}
-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, udpSocketBufSize)
-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, udpSocketBufSize)
+				if bufSize > 0 {
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, bufSize)
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize)
+				}
 			}); err != nil {
 				return err
 			}

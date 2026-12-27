@@ -2,6 +2,7 @@
 package fib
 
 import (
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"github.com/soasurs/quiver/internal/control"
 )
 
+const fibHashThreshold = 8
+
 // Route is a parsed FIB entry with primary and backup source-routed paths.
 type Route struct {
 	Prefix      netip.Prefix
@@ -23,9 +26,49 @@ type Route struct {
 }
 
 type snapshot struct {
-	epoch uint64
-	v4    []Route
-	v6    []Route
+	epoch   uint64
+	v4      []Route
+	v6      []Route
+	v4Lens  []int
+	v4ByLen [33]map[uint32]Route
+	v6Lens  []int
+	v6ByLen [129]map[[2]uint64]Route
+}
+
+func v4MaskedKey(addr netip.Addr, bits int) uint32 {
+	if bits == 0 {
+		return 0
+	}
+	b := addr.As4()
+	v := binary.BigEndian.Uint32(b[:])
+	mask := uint32(0xFFFFFFFF) << (32 - bits)
+	return v & mask
+}
+
+func v6MaskedKey(addr netip.Addr, bits int) [2]uint64 {
+	if bits == 0 {
+		return [2]uint64{}
+	}
+	b := addr.As16()
+	hi := binary.BigEndian.Uint64(b[0:8])
+	lo := binary.BigEndian.Uint64(b[8:16])
+	if bits <= 64 {
+		return [2]uint64{hi & (uint64(0xFFFFFFFFFFFFFFFF) << (64 - bits)), 0}
+	}
+	return [2]uint64{hi, lo & (uint64(0xFFFFFFFFFFFFFFFF) << (128 - bits))}
+}
+
+func selectRoutePath(rt *Route, isNextHopUp func(uint8) bool) (path []uint8, usedBackup bool, ok bool) {
+	if len(rt.PrimaryPath) > 0 && (isNextHopUp == nil || isNextHopUp(rt.PrimaryPath[0])) {
+		return rt.PrimaryPath, false, true
+	}
+	if len(rt.BackupPath) > 0 && (isNextHopUp == nil || isNextHopUp(rt.BackupPath[0])) {
+		return rt.BackupPath, true, true
+	}
+	if len(rt.PrimaryPath) > 0 {
+		return rt.PrimaryPath, false, true
+	}
+	return nil, false, false
 }
 
 type cacheFile struct {
@@ -115,6 +158,30 @@ func (s *Store) apply(epoch uint64, entries []control.FibEntry, persist bool) (b
 	}
 	slices.SortFunc(next.v4, byBitsDesc)
 	slices.SortFunc(next.v6, byBitsDesc)
+	if len(next.v4) > fibHashThreshold {
+		lastLen := -1
+		for _, rt := range next.v4 {
+			bits := rt.Prefix.Bits()
+			if bits != lastLen {
+				next.v4Lens = append(next.v4Lens, bits)
+				next.v4ByLen[bits] = make(map[uint32]Route)
+				lastLen = bits
+			}
+			next.v4ByLen[bits][v4MaskedKey(rt.Prefix.Addr(), bits)] = rt
+		}
+	}
+	if len(next.v6) > fibHashThreshold {
+		lastLen := -1
+		for _, rt := range next.v6 {
+			bits := rt.Prefix.Bits()
+			if bits != lastLen {
+				next.v6Lens = append(next.v6Lens, bits)
+				next.v6ByLen[bits] = make(map[[2]uint64]Route)
+				lastLen = bits
+			}
+			next.v6ByLen[bits][v6MaskedKey(rt.Prefix.Addr(), bits)] = rt
+		}
+	}
 	s.snap.Store(next)
 
 	if persist && s.cachePath != "" {
@@ -141,6 +208,8 @@ func (s *Store) saveCache(epoch uint64, entries []control.FibEntry) error {
 }
 
 // Lookup selects the longest-prefix-match route for dst.
+// Small tables (<= 8 entries) use an L1-friendly linear scan; larger tables use
+// per-prefix-length hash maps ordered from longest to shortest prefix.
 // When isNextHopUp is non-nil and reports the primary first-hop as down,
 // BackupPath is returned immediately for local Fast Reroute.
 func (s *Store) Lookup(dst netip.Addr, isNextHopUp func(uint8) bool) (path []uint8, usedBackup bool, ok bool) {
@@ -149,26 +218,34 @@ func (s *Store) Lookup(dst netip.Addr, isNextHopUp func(uint8) bool) (path []uin
 	}
 	dst = dst.Unmap()
 	cur := s.snap.Load()
-	var table []Route
 	if dst.Is4() {
-		table = cur.v4
-	} else {
-		table = cur.v6
-	}
-	for _, rt := range table {
-		if !rt.Prefix.Contains(dst) {
-			continue
+		if len(cur.v4) > fibHashThreshold {
+			for _, bits := range cur.v4Lens {
+				if rt, found := cur.v4ByLen[bits][v4MaskedKey(dst, bits)]; found {
+					return selectRoutePath(&rt, isNextHopUp)
+				}
+			}
+			return nil, false, false
 		}
-		if len(rt.PrimaryPath) > 0 && (isNextHopUp == nil || isNextHopUp(rt.PrimaryPath[0])) {
-			return rt.PrimaryPath, false, true
-		}
-		if len(rt.BackupPath) > 0 && (isNextHopUp == nil || isNextHopUp(rt.BackupPath[0])) {
-			return rt.BackupPath, true, true
-		}
-		if len(rt.PrimaryPath) > 0 {
-			return rt.PrimaryPath, false, true
+		for i := range cur.v4 {
+			if cur.v4[i].Prefix.Contains(dst) {
+				return selectRoutePath(&cur.v4[i], isNextHopUp)
+			}
 		}
 		return nil, false, false
+	}
+	if len(cur.v6) > fibHashThreshold {
+		for _, bits := range cur.v6Lens {
+			if rt, found := cur.v6ByLen[bits][v6MaskedKey(dst, bits)]; found {
+				return selectRoutePath(&rt, isNextHopUp)
+			}
+		}
+		return nil, false, false
+	}
+	for i := range cur.v6 {
+		if cur.v6[i].Prefix.Contains(dst) {
+			return selectRoutePath(&cur.v6[i], isNextHopUp)
+		}
 	}
 	return nil, false, false
 }

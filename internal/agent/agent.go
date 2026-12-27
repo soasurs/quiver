@@ -45,10 +45,12 @@ type Agent struct {
 	fwd        *forward.Manager
 	tunDev     tun.Device
 	ownsTUN    bool
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	linkNotify chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	linkNotify  chan struct{}
+	rxLocalBufs [transport.MaxBatchSize][]byte
+	rxLocalSizes [transport.MaxBatchSize]int
 }
 
 // New constructs an Agent and prepares its QUIC peer pool and optional TUN device.
@@ -234,8 +236,6 @@ func (a *Agent) Close() error {
 
 func (a *Agent) handleIncomingBatch(bufs [][]byte, plainLens []int, _ []uint8, fwdOut *[]transport.TxItem) {
 	const frameOff = transport.DataHeadroom - wire.HeaderSize
-	var localBufs [transport.MaxBatchSize][]byte
-	var localSizes [transport.MaxBatchSize]int
 	localN := 0
 
 	for i := range bufs {
@@ -255,8 +255,8 @@ func (a *Agent) handleIncomingBatch(bufs [][]byte, plainLens []int, _ []uint8, f
 				a.logger.Debug("relay received frame addressed to itself")
 				continue
 			}
-			localBufs[localN] = bufs[i]
-			localSizes[localN] = plen - wire.HeaderSize
+			a.rxLocalBufs[localN] = bufs[i]
+			a.rxLocalSizes[localN] = plen - wire.HeaderSize
 			localN++
 			continue
 		}
@@ -269,12 +269,13 @@ func (a *Agent) handleIncomingBatch(bufs [][]byte, plainLens []int, _ []uint8, f
 
 	if localN > 0 {
 		if bd, ok := a.tunDev.(tun.BatchDevice); ok {
-			_ = bd.WriteBatch(localBufs[:localN], localSizes[:localN], transport.DataHeadroom)
-			return
+			_ = bd.WriteBatch(a.rxLocalBufs[:localN], a.rxLocalSizes[:localN], transport.DataHeadroom)
+		} else {
+			for i := range localN {
+				_, _ = a.tunDev.Write(a.rxLocalBufs[i][transport.DataHeadroom : transport.DataHeadroom+a.rxLocalSizes[i]])
+			}
 		}
-		for i := range localN {
-			_, _ = a.tunDev.Write(localBufs[i][transport.DataHeadroom : transport.DataHeadroom+localSizes[i]])
-		}
+		clear(a.rxLocalBufs[:localN])
 	}
 }
 

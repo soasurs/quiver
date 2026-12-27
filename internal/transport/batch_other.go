@@ -14,9 +14,11 @@ type udpBatchConn struct {
 	conn *net.UDPConn
 }
 
-func newUDPBatchConn(conn *net.UDPConn) (*udpBatchConn, error) {
+func newUDPBatchConn(conn *net.UDPConn, _, _ bool) (*udpBatchConn, error) {
 	return &udpBatchConn{conn: conn}, nil
 }
+
+func (b *udpBatchConn) UsesExternalRxBufs() bool { return false }
 
 func (b *udpBatchConn) ReadBatch(_ *rxBatchState, bufs [][]byte, sizes []int, addrs []netip.AddrPort) (int, error) {
 	if len(bufs) == 0 || len(sizes) == 0 || len(addrs) == 0 {

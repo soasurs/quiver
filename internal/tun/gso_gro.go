@@ -36,22 +36,45 @@ var (
 	errBatchSmall   = errors.New("tun: GSO segment count exceeds output batch capacity")
 )
 
+var nativeLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
 func checksumUpdate(sum uint32, b []byte) uint32 {
+	var sum64, carry uint64
 	i := 0
 	n := len(b)
+	for ; i+32 <= n; i += 32 {
+		sum64, carry = bits.Add64(sum64, binary.NativeEndian.Uint64(b[i:i+8]), carry)
+		sum64, carry = bits.Add64(sum64, binary.NativeEndian.Uint64(b[i+8:i+16]), carry)
+		sum64, carry = bits.Add64(sum64, binary.NativeEndian.Uint64(b[i+16:i+24]), carry)
+		sum64, carry = bits.Add64(sum64, binary.NativeEndian.Uint64(b[i+24:i+32]), carry)
+	}
 	for ; i+8 <= n; i += 8 {
-		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
-		sum += uint32(binary.BigEndian.Uint16(b[i+2 : i+4]))
-		sum += uint32(binary.BigEndian.Uint16(b[i+4 : i+6]))
-		sum += uint32(binary.BigEndian.Uint16(b[i+6 : i+8]))
+		sum64, carry = bits.Add64(sum64, binary.NativeEndian.Uint64(b[i:i+8]), carry)
+	}
+	for ; i+4 <= n; i += 4 {
+		sum64, carry = bits.Add64(sum64, uint64(binary.NativeEndian.Uint32(b[i:i+4])), carry)
 	}
 	for ; i+2 <= n; i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
+		sum64, carry = bits.Add64(sum64, uint64(binary.NativeEndian.Uint16(b[i:i+2])), carry)
 	}
 	if i < n {
-		sum += uint32(b[i]) << 8
+		if nativeLittleEndian {
+			sum64, carry = bits.Add64(sum64, uint64(b[i]), carry)
+		} else {
+			sum64, carry = bits.Add64(sum64, uint64(b[i])<<8, carry)
+		}
 	}
-	return sum
+	sum64, carry = bits.Add64(sum64, carry, 0)
+	sum64 += carry
+	sum64 = (sum64 & 0xFFFFFFFF) + (sum64 >> 32)
+	sum64 = (sum64 & 0xFFFFFFFF) + (sum64 >> 32)
+	sum64 = (sum64 & 0xFFFF) + (sum64 >> 16)
+	sum64 = (sum64 & 0xFFFF) + (sum64 >> 16)
+	s16 := uint16(sum64)
+	if nativeLittleEndian {
+		s16 = bits.RotateLeft16(s16, 8)
+	}
+	return sum + uint32(s16)
 }
 
 func foldChecksum(sum uint32) uint16 {
@@ -434,9 +457,200 @@ type groFlow struct {
 	buf       [VirtioNetHdrSize + maxGROPacketSize]byte
 }
 
+const maxUDPGROSegments = 64
+
+type udpMeta struct {
+	key      tcpFlowKey
+	isV4     bool
+	ipHdrLen int
+	payOff   int
+	payLen   int
+	tosOrTC  uint8
+	ttlOrHop uint8
+	df       bool
+}
+
+func parseCoalesceableUDP(ip []byte) (udpMeta, bool) {
+	if len(ip) < 28 {
+		return udpMeta{}, false
+	}
+	var m udpMeta
+	switch ip[0] >> 4 {
+	case 4:
+		ihl := int(ip[0]&0x0F) * 4
+		if ihl != 20 || ip[9] != 17 {
+			return udpMeta{}, false
+		}
+		frag := binary.BigEndian.Uint16(ip[6:8])
+		if frag&0x3FFF != 0 {
+			return udpMeta{}, false
+		}
+		totalLen := int(binary.BigEndian.Uint16(ip[2:4]))
+		if totalLen < 28 || totalLen > len(ip) {
+			return udpMeta{}, false
+		}
+		udpLen := int(binary.BigEndian.Uint16(ip[24:26]))
+		if udpLen != totalLen-20 || udpLen <= 8 {
+			return udpMeta{}, false
+		}
+		// Skip IPv4 UDP packets with checksum disabled (0x0000).
+		if ip[26] == 0 && ip[27] == 0 {
+			return udpMeta{}, false
+		}
+		m.isV4 = true
+		m.ipHdrLen = 20
+		m.payOff = 28
+		m.payLen = udpLen - 8
+		m.tosOrTC = ip[1]
+		m.ttlOrHop = ip[8]
+		m.df = (frag & 0x4000) != 0
+		m.key.src = netip.AddrFrom4([4]byte(ip[12:16]))
+		m.key.dst = netip.AddrFrom4([4]byte(ip[16:20]))
+		m.key.srcPort = binary.BigEndian.Uint16(ip[20:22])
+		m.key.dstPort = binary.BigEndian.Uint16(ip[22:24])
+	case 6:
+		if len(ip) < 48 || ip[6] != 17 {
+			return udpMeta{}, false
+		}
+		payLen6 := int(binary.BigEndian.Uint16(ip[4:6]))
+		if payLen6 < 8 || 40+payLen6 > len(ip) {
+			return udpMeta{}, false
+		}
+		udpLen := int(binary.BigEndian.Uint16(ip[44:46]))
+		if udpLen != payLen6 || udpLen <= 8 {
+			return udpMeta{}, false
+		}
+		// RFC 8200: IPv6 UDP checksum 0 is invalid (unless tunneling exception).
+		if ip[46] == 0 && ip[47] == 0 {
+			return udpMeta{}, false
+		}
+		m.isV4 = false
+		m.ipHdrLen = 40
+		m.payOff = 48
+		m.payLen = udpLen - 8
+		m.tosOrTC = ((ip[0] & 0x0F) << 4) | (ip[1] >> 4)
+		m.ttlOrHop = ip[7]
+		m.key.src = netip.AddrFrom16([16]byte(ip[8:24]))
+		m.key.dst = netip.AddrFrom16([16]byte(ip[24:40]))
+		m.key.srcPort = binary.BigEndian.Uint16(ip[40:42])
+		m.key.dstPort = binary.BigEndian.Uint16(ip[42:44])
+	default:
+		return udpMeta{}, false
+	}
+	return m, true
+}
+
+func parseUDPFlowKeyOnly(ip []byte) (tcpFlowKey, bool) {
+	if len(ip) < 24 {
+		return tcpFlowKey{}, false
+	}
+	switch ip[0] >> 4 {
+	case 4:
+		ihl := int(ip[0]&0x0F) * 4
+		if ihl < 20 || len(ip) < ihl+4 || ip[9] != 17 {
+			return tcpFlowKey{}, false
+		}
+		return tcpFlowKey{
+			src:     netip.AddrFrom4([4]byte(ip[12:16])),
+			dst:     netip.AddrFrom4([4]byte(ip[16:20])),
+			srcPort: binary.BigEndian.Uint16(ip[ihl : ihl+2]),
+			dstPort: binary.BigEndian.Uint16(ip[ihl+2 : ihl+4]),
+		}, true
+	case 6:
+		if len(ip) < 44 || ip[6] != 17 {
+			return tcpFlowKey{}, false
+		}
+		return tcpFlowKey{
+			src:     netip.AddrFrom16([16]byte(ip[8:24])),
+			dst:     netip.AddrFrom16([16]byte(ip[24:40])),
+			srcPort: binary.BigEndian.Uint16(ip[40:42]),
+			dstPort: binary.BigEndian.Uint16(ip[42:44]),
+		}, true
+	default:
+		return tcpFlowKey{}, false
+	}
+}
+
+type udpGROFlow struct {
+	active    bool
+	meta      udpMeta
+	gsoSize   int
+	segCount  int
+	totalLen  int // IP header + UDP header + coalesced payload length (excluding virtio_net_hdr)
+	firstBuf  []byte
+	firstOff  int
+	firstSize int
+	buf       [VirtioNetHdrSize + maxGROPacketSize]byte
+}
+
 type tcpGROCoalescer struct {
-	activeMask uint16
-	flows      [16]groFlow
+	activeMask    uint16
+	flows         [16]groFlow
+	enableUDP     bool
+	udpActiveMask uint16
+	udpFlows      [16]udpGROFlow
+}
+
+func (c *tcpGROCoalescer) findUDPFlow(key tcpFlowKey) int {
+	if c.udpActiveMask == 0 {
+		return -1
+	}
+	for mask := c.udpActiveMask; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros16(mask)
+		if c.udpFlows[i].meta.key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *tcpGROCoalescer) allocUDPSlot(writeFn func([]byte) error) (int, error) {
+	if c.udpActiveMask != 0xFFFF {
+		return bits.TrailingZeros16(^c.udpActiveMask), nil
+	}
+	if err := c.flushUDPSlot(0, writeFn); err != nil {
+		return -1, err
+	}
+	return 0, nil
+}
+
+func (c *tcpGROCoalescer) flushUDPSlot(idx int, writeFn func([]byte) error) error {
+	f := &c.udpFlows[idx]
+	if !f.active {
+		return nil
+	}
+	f.active = false
+	c.udpActiveMask &^= 1 << uint(idx)
+
+	if f.segCount == 1 {
+		start := f.firstOff - VirtioNetHdrSize
+		clear(f.firstBuf[start:f.firstOff])
+		return writeFn(f.firstBuf[start : f.firstOff+f.firstSize])
+	}
+
+	ip := f.buf[VirtioNetHdrSize : VirtioNetHdrSize+f.totalLen]
+	m := f.meta
+	if m.isV4 {
+		binary.BigEndian.PutUint16(ip[2:4], uint16(f.totalLen))
+		ip[10], ip[11] = 0, 0
+		binary.BigEndian.PutUint16(ip[10:12], ipv4HeaderChecksum(ip[:m.ipHdrLen]))
+	} else {
+		binary.BigEndian.PutUint16(ip[4:6], uint16(f.totalLen-40))
+	}
+	udpLen := uint32(f.totalLen - m.ipHdrLen)
+	binary.BigEndian.PutUint16(ip[m.ipHdrLen+4:m.ipHdrLen+6], uint16(udpLen))
+	// Linux __udp_gso_segment adjusts checksum via csum16_sub(uh->check, uh->len) + htons(8 + mss),
+	// so the partial checksum must include the full coalesced udpLen (un-inverted).
+	pSum := foldChecksum(pseudoHeaderSum(ip, 17, udpLen))
+	binary.BigEndian.PutUint16(ip[m.ipHdrLen+6:m.ipHdrLen+8], pSum)
+
+	f.buf[0] = virtioNetHdrFNeedsCsum
+	f.buf[1] = virtioNetHdrGSOUDPL4
+	binary.LittleEndian.PutUint16(f.buf[2:4], uint16(m.ipHdrLen+8))
+	binary.LittleEndian.PutUint16(f.buf[4:6], uint16(f.gsoSize))
+	binary.LittleEndian.PutUint16(f.buf[6:8], uint16(m.ipHdrLen))
+	binary.LittleEndian.PutUint16(f.buf[8:10], 6)
+	return writeFn(f.buf[:VirtioNetHdrSize+f.totalLen])
 }
 
 func (c *tcpGROCoalescer) findFlow(key tcpFlowKey) int {
@@ -517,8 +731,80 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 			continue
 		}
 		ip := bufs[i][offset : offset+sz]
-		isTCP := (sz >= 40 && ip[0]>>4 == 4 && ip[9] == 6) || (sz >= 60 && ip[0]>>4 == 6 && ip[6] == 6)
-		if !isTCP {
+		var proto uint8
+		if sz >= 20 {
+			switch ip[0] >> 4 {
+			case 4:
+				proto = ip[9]
+			case 6:
+				if sz >= 40 {
+					proto = ip[6]
+				}
+			}
+		}
+		if proto == 17 && c.enableUDP {
+			m, ok := parseCoalesceableUDP(ip)
+			if !ok {
+				if c.udpActiveMask != 0 {
+					if fk, isUDP := parseUDPFlowKeyOnly(ip); isUDP {
+						if slot := c.findUDPFlow(fk); slot >= 0 {
+							recordErr(c.flushUDPSlot(slot, writeFn))
+						}
+					}
+				}
+				start := offset - VirtioNetHdrSize
+				clear(bufs[i][start:offset])
+				recordErr(writeFn(bufs[i][start : offset+sz]))
+				continue
+			}
+
+			slot := c.findUDPFlow(m.key)
+			if slot >= 0 {
+				f := &c.udpFlows[slot]
+				canMerge := f.meta.isV4 == m.isV4 &&
+					f.meta.tosOrTC == m.tosOrTC &&
+					f.meta.ttlOrHop == m.ttlOrHop &&
+					f.meta.df == m.df &&
+					m.payLen <= f.gsoSize &&
+					f.segCount < maxUDPGROSegments &&
+					f.totalLen+m.payLen <= maxGROPacketSize
+
+				if canMerge {
+					if f.segCount == 1 {
+						copy(f.buf[VirtioNetHdrSize:VirtioNetHdrSize+f.firstSize], f.firstBuf[f.firstOff:f.firstOff+f.firstSize])
+					}
+					copy(f.buf[VirtioNetHdrSize+f.totalLen:], ip[m.payOff:m.payOff+m.payLen])
+					f.totalLen += m.payLen
+					f.segCount++
+					if m.payLen < f.gsoSize || f.segCount == maxUDPGROSegments {
+						recordErr(c.flushUDPSlot(slot, writeFn))
+					}
+					continue
+				}
+				recordErr(c.flushUDPSlot(slot, writeFn))
+			}
+
+			newSlot, err := c.allocUDPSlot(writeFn)
+			if err != nil {
+				recordErr(err)
+				start := offset - VirtioNetHdrSize
+				clear(bufs[i][start:offset])
+				recordErr(writeFn(bufs[i][start : offset+sz]))
+				continue
+			}
+			f := &c.udpFlows[newSlot]
+			f.active = true
+			c.udpActiveMask |= 1 << uint(newSlot)
+			f.meta = m
+			f.gsoSize = m.payLen
+			f.segCount = 1
+			f.totalLen = sz
+			f.firstBuf = bufs[i]
+			f.firstOff = offset
+			f.firstSize = sz
+			continue
+		}
+		if proto != 6 || (ip[0]>>4 == 4 && sz < 40) || (ip[0]>>4 == 6 && sz < 60) {
 			start := offset - VirtioNetHdrSize
 			clear(bufs[i][start:offset])
 			recordErr(writeFn(bufs[i][start : offset+sz]))
@@ -526,9 +812,11 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 		}
 		m, ok := parseCoalesceableTCP(ip)
 		if !ok {
-			if fk, isTCP := parseTCPFlowKeyOnly(ip); isTCP {
-				if slot := c.findFlow(fk); slot >= 0 {
-					recordErr(c.flushSlot(slot, writeFn))
+			if c.activeMask != 0 {
+				if fk, isTCP := parseTCPFlowKeyOnly(ip); isTCP {
+					if slot := c.findFlow(fk); slot >= 0 {
+						recordErr(c.flushSlot(slot, writeFn))
+					}
 				}
 			}
 			start := offset - VirtioNetHdrSize
@@ -607,6 +895,10 @@ func (c *tcpGROCoalescer) coalesceBatch(bufs [][]byte, sizes []int, offset int, 
 	for mask := c.activeMask; mask != 0; mask &= mask - 1 {
 		i := bits.TrailingZeros16(mask)
 		recordErr(c.flushSlot(i, writeFn))
+	}
+	for mask := c.udpActiveMask; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros16(mask)
+		recordErr(c.flushUDPSlot(i, writeFn))
 	}
 	return firstErr
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,6 +15,8 @@ import (
 const (
 	defaultRelayIdleTimeout = 60 * time.Second
 	relayBufSize            = 4096
+	relayControlUpstreamBuf = 512 * 1024
+	relayDataUpstreamBuf    = 1024 * 1024
 )
 
 // UDPRelayConfig configures a transparent UDP relay used to forward encrypted QUIC control traffic.
@@ -29,22 +32,27 @@ type UDPRelayConfig struct {
 type relaySession struct {
 	clientAddr netip.AddrPort
 	upstream   *net.UDPConn
+	batchConn  *udpBatchConn
+	txState    txBatchState // owned exclusively by UDPRelay.readLoop
 	lastActive atomic.Int64
+	closed     atomic.Bool
 	cancel     context.CancelFunc
 }
 
 // UDPRelay forwards UDP datagrams between downstream clients and an upstream controller target.
 // Because traffic stays encrypted end-to-end with QUIC mTLS, the relay never terminates TLS.
 type UDPRelay struct {
-	cfg        UDPRelayConfig
-	logger     *slog.Logger
-	listenConn *net.UDPConn
-	targetAddr netip.AddrPort
+	cfg         UDPRelayConfig
+	logger      *slog.Logger
+	listenConn  *net.UDPConn
+	listenBatch *udpBatchConn
+	targetAddr  netip.AddrPort
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	snap     atomic.Pointer[map[netip.AddrPort]*relaySession]
 	mu       sync.Mutex
 	sessions map[netip.AddrPort]*relaySession
 }
@@ -72,16 +80,30 @@ func NewUDPRelay(cfg UDPRelayConfig) (*UDPRelay, error) {
 	if cfg.ControlQoS {
 		SetControlQoS(listenConn)
 	}
+	listenBatch, err := newUDPBatchConn(listenConn, false, false)
+	if err != nil {
+		_ = listenConn.Close()
+		return nil, fmt.Errorf("udprelay: init batch conn: %w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &UDPRelay{
-		cfg:        cfg,
-		logger:     logger,
-		listenConn: listenConn,
-		targetAddr: normalizeAddrPort(targetAddr.AddrPort()),
-		ctx:        ctx,
-		cancel:     cancel,
-		sessions:   make(map[netip.AddrPort]*relaySession),
-	}, nil
+	r := &UDPRelay{
+		cfg:         cfg,
+		logger:      logger,
+		listenConn:  listenConn,
+		listenBatch: listenBatch,
+		targetAddr:  normalizeAddrPort(targetAddr.AddrPort()),
+		ctx:         ctx,
+		cancel:      cancel,
+		sessions:    make(map[netip.AddrPort]*relaySession),
+	}
+	empty := make(map[netip.AddrPort]*relaySession)
+	r.snap.Store(&empty)
+	return r, nil
+}
+
+func (r *UDPRelay) publishSnapLocked() {
+	cp := maps.Clone(r.sessions)
+	r.snap.Store(&cp)
 }
 
 // LocalAddr returns the bound listening UDP address.
@@ -102,10 +124,12 @@ func (r *UDPRelay) Close() error {
 
 	r.mu.Lock()
 	for k, sess := range r.sessions {
+		sess.closed.Store(true)
 		sess.cancel()
 		_ = sess.upstream.Close()
 		delete(r.sessions, k)
 	}
+	r.publishSnapLocked()
 	r.mu.Unlock()
 
 	r.wg.Wait()
@@ -113,9 +137,24 @@ func (r *UDPRelay) Close() error {
 }
 
 func (r *UDPRelay) readLoop() {
-	buf := make([]byte, relayBufSize)
+	var rxBufs [MaxBatchSize][]byte
+	for i := range rxBufs {
+		rxBufs[i] = make([]byte, relayBufSize)
+	}
+	var rxSizes [MaxBatchSize]int
+	var rxAddrs [MaxBatchSize]netip.AddrPort
+	var rxState rxBatchState
+	var outPkts [MaxBatchSize][]byte
+	var outAddrs [MaxBatchSize]netip.AddrPort
+	for i := range outAddrs {
+		outAddrs[i] = r.targetAddr
+	}
+
+	var lastClient netip.AddrPort
+	var lastSess *relaySession
+
 	for {
-		n, clientAddr, err := r.listenConn.ReadFromUDPAddrPort(buf)
+		n, err := r.listenBatch.ReadBatch(&rxState, rxBufs[:], rxSizes[:], rxAddrs[:])
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -123,55 +162,111 @@ func (r *UDPRelay) readLoop() {
 			r.logger.Debug("udprelay read error", "err", err)
 			continue
 		}
-		clientAddr = normalizeAddrPort(clientAddr)
-		sess, err := r.getOrCreateSession(clientAddr)
-		if err != nil {
-			r.logger.Warn("udprelay upstream open failed", "client", clientAddr.String(), "err", err)
-			continue
+
+		nowNS := time.Now().UnixNano()
+		sessMap := *r.snap.Load()
+		var grpSess *relaySession
+		grpLen := 0
+
+		for i := range n {
+			clientAddr := normalizeAddrPort(rxAddrs[i])
+			var sess *relaySession
+			if clientAddr == lastClient && lastSess != nil && !lastSess.closed.Load() {
+				sess = lastSess
+			} else {
+				sess = sessMap[clientAddr]
+				if sess == nil || sess.closed.Load() {
+					var gErr error
+					sess, gErr = r.getOrCreateSession(clientAddr)
+					if gErr != nil {
+						r.logger.Warn("udprelay upstream open failed", "client", clientAddr.String(), "err", gErr)
+						continue
+					}
+					sessMap = *r.snap.Load()
+				}
+				lastClient = clientAddr
+				lastSess = sess
+			}
+
+			if grpSess != nil && sess != grpSess {
+				grpSess.lastActive.Store(nowNS)
+				_ = grpSess.batchConn.WriteBatch(&grpSess.txState, outPkts[:grpLen], outAddrs[:grpLen])
+				grpLen = 0
+			}
+			grpSess = sess
+			outPkts[grpLen] = rxBufs[i][:rxSizes[i]]
+			grpLen++
 		}
-		sess.lastActive.Store(time.Now().UnixNano())
-		_, _ = sess.upstream.WriteToUDPAddrPort(buf[:n], r.targetAddr)
+		if grpSess != nil && grpLen > 0 {
+			grpSess.lastActive.Store(nowNS)
+			_ = grpSess.batchConn.WriteBatch(&grpSess.txState, outPkts[:grpLen], outAddrs[:grpLen])
+		}
 	}
 }
 
 func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if sess, ok := r.sessions[clientAddr]; ok {
+	if sess, ok := r.sessions[clientAddr]; ok && !sess.closed.Load() {
 		return sess, nil
 	}
 	bindAddr := "0.0.0.0:0"
 	if r.targetAddr.Addr().Is6() {
 		bindAddr = "[::]:0"
 	}
-	upstream, err := ListenUDP(bindAddr, r.cfg.FWMark)
+	upstreamBuf := relayDataUpstreamBuf
+	if r.cfg.ControlQoS {
+		upstreamBuf = relayControlUpstreamBuf
+	}
+	upstream, err := ListenUDPWithBuf(bindAddr, r.cfg.FWMark, upstreamBuf)
 	if err != nil {
 		return nil, err
 	}
 	if r.cfg.ControlQoS {
 		SetControlQoS(upstream)
 	}
+	upBatch, err := newUDPBatchConn(upstream, false, false)
+	if err != nil {
+		_ = upstream.Close()
+		return nil, err
+	}
 	sCtx, sCancel := context.WithCancel(r.ctx)
 	sess := &relaySession{
 		clientAddr: clientAddr,
 		upstream:   upstream,
+		batchConn:  upBatch,
 		cancel:     sCancel,
 	}
 	sess.lastActive.Store(time.Now().UnixNano())
 	r.sessions[clientAddr] = sess
+	r.publishSnapLocked()
 
 	r.wg.Go(func() {
 		defer func() {
+			sess.closed.Store(true)
 			r.mu.Lock()
 			if cur := r.sessions[clientAddr]; cur == sess {
 				delete(r.sessions, clientAddr)
+				r.publishSnapLocked()
 			}
 			r.mu.Unlock()
 			_ = upstream.Close()
 		}()
-		buf := make([]byte, relayBufSize)
+		var rxBufs [MaxBatchSize][]byte
+		for i := range rxBufs {
+			rxBufs[i] = make([]byte, relayBufSize)
+		}
+		var rxSizes [MaxBatchSize]int
+		var rxAddrs [MaxBatchSize]netip.AddrPort
+		var rxState rxBatchState
+		var txState txBatchState
+		var outPkts [MaxBatchSize][]byte
+		var outAddrs [MaxBatchSize]netip.AddrPort
+		for i := range outAddrs {
+			outAddrs[i] = sess.clientAddr
+		}
 		for {
-			n, _, err := upstream.ReadFromUDPAddrPort(buf)
+			n, err := sess.batchConn.ReadBatch(&rxState, rxBufs[:], rxSizes[:], rxAddrs[:])
 			if err != nil {
 				if sCtx.Err() != nil || r.ctx.Err() != nil {
 					return
@@ -179,7 +274,10 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 				return
 			}
 			sess.lastActive.Store(time.Now().UnixNano())
-			_, _ = r.listenConn.WriteToUDPAddrPort(buf[:n], sess.clientAddr)
+			for i := range n {
+				outPkts[i] = rxBufs[i][:rxSizes[i]]
+			}
+			_ = r.listenBatch.WriteBatch(&txState, outPkts[:n], outAddrs[:n])
 		}
 	})
 	return sess, nil
@@ -196,13 +294,19 @@ func (r *UDPRelay) reapLoop() {
 			return
 		case now := <-ticker.C:
 			cutoff := now.Add(-r.cfg.IdleTimeout).UnixNano()
+			dirty := false
 			r.mu.Lock()
 			for k, sess := range r.sessions {
 				if sess.lastActive.Load() < cutoff {
+					sess.closed.Store(true)
 					sess.cancel()
 					_ = sess.upstream.Close()
 					delete(r.sessions, k)
+					dirty = true
 				}
+			}
+			if dirty {
+				r.publishSnapLocked()
 			}
 			r.mu.Unlock()
 		}

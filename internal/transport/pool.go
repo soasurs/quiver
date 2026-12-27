@@ -124,9 +124,10 @@ type PeerPool struct {
 	leafCert  *x509.Certificate
 	privKey   *mldsa.PrivateKey
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	monoBase time.Time
 
 	reassembler *hsReassembler
 	replayCache *initReplayCache
@@ -186,7 +187,7 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("transport: listen UDP %s: %w", cfg.ListenAddr, err)
 	}
-	batchConn, err := newUDPBatchConn(udpConn)
+	batchConn, err := newUDPBatchConn(udpConn, true, true)
 	if err != nil {
 		_ = udpConn.Close()
 		return nil, fmt.Errorf("transport: init UDP batch conn: %w", err)
@@ -203,6 +204,7 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		privKey:         privKey,
 		ctx:             ctx,
 		cancel:          cancel,
+		monoBase:        time.Now(),
 		reassembler:     newHSReassembler(),
 		replayCache:     newInitReplayCache(),
 		recentResps:     newRecentRespCache(),
@@ -372,6 +374,8 @@ func (s *BatchSender) Send(items []TxItem) error {
 	for start := 0; start < len(items); start += MaxBatchSize {
 		end := min(start+MaxBatchSize, len(items))
 		k := 0
+		var lastTracker *probeTracker
+		accTx := 0
 		for _, it := range items[start:end] {
 			sess := p.fastPeers[it.PeerID].Load()
 			if sess == nil || sess.closed.Load() {
@@ -398,8 +402,19 @@ func (s *BatchSender) Send(items []TxItem) error {
 			s.addrs[k] = *ap
 			k++
 			if sess.tracker != nil {
-				sess.tracker.recordTx(it.PlainLen)
+				if sess.tracker == lastTracker {
+					accTx += it.PlainLen
+				} else {
+					if lastTracker != nil {
+						lastTracker.recordTx(accTx)
+					}
+					lastTracker = sess.tracker
+					accTx = it.PlainLen
+				}
 			}
+		}
+		if lastTracker != nil {
+			lastTracker.recordTx(accTx)
 		}
 		if k > 0 {
 			if err := p.batchConn.WriteBatch(&s.txState, s.pkts[:k], s.addrs[:k]); err != nil && firstErr == nil {
@@ -643,8 +658,10 @@ func (p *PeerPool) SnapshotMetrics() []control.LinkMetrics {
 
 func (p *PeerPool) recvLoop() {
 	var rxBufs [MaxBatchSize][]byte
-	for i := range rxBufs {
-		rxBufs[i] = make([]byte, PacketBufSize)
+	if !p.batchConn.UsesExternalRxBufs() {
+		for i := range rxBufs {
+			rxBufs[i] = make([]byte, PacketBufSize)
+		}
 	}
 	var rxSizes [MaxBatchSize]int
 	var rxAddrs [MaxBatchSize]netip.AddrPort
@@ -667,11 +684,17 @@ func (p *PeerPool) recvLoop() {
 			continue
 		}
 
+		batchNow := time.Now()
+		batchNowNS := batchNow.UnixNano()
 		dataBufs = dataBufs[:0]
 		dataLens = dataLens[:0]
 		dataPeers = dataPeers[:0]
 		fwdItems = fwdItems[:0]
 		rxLookup := *p.rxMap.Load()
+
+		var lastSID uint32
+		var lastSess *aeadSession
+		accRx := 0
 
 		for i := range n {
 			pktLen := rxSizes[i]
@@ -686,7 +709,12 @@ func (p *PeerPool) recvLoop() {
 				continue
 			}
 
-			sess := rxLookup[sid]
+			var sess *aeadSession
+			if sid == lastSID && lastSess != nil {
+				sess = lastSess
+			} else {
+				sess = rxLookup[sid]
+			}
 			if sess == nil {
 				continue
 			}
@@ -698,6 +726,7 @@ func (p *PeerPool) recvLoop() {
 			if sess.pendingIn.Load() {
 				p.promotePendingInbound(sess, remoteAddr)
 				rxLookup = *p.rxMap.Load()
+				lastSID = 0
 			}
 			// Authenticated NAT roaming update (constrained to the session's address family).
 			if slotFromAddr(remoteAddr) == sess.familySlot {
@@ -706,8 +735,18 @@ func (p *PeerPool) recvLoop() {
 					sess.remoteAddr.Store(new(remoteAddr))
 				}
 			}
-			if sess.tracker != nil {
-				sess.tracker.recordRx(len(plain))
+			if sess == lastSess {
+				accRx += len(plain)
+			} else {
+				if lastSess != nil {
+					lastSess.lastRxNS.Store(batchNowNS)
+					if lastSess.tracker != nil && accRx > 0 {
+						lastSess.tracker.recordRx(accRx)
+					}
+				}
+				lastSess = sess
+				lastSID = sid
+				accRx = len(plain)
 			}
 
 			typ, err := wire.FrameType(plain)
@@ -740,12 +779,12 @@ func (p *PeerPool) recvLoop() {
 				if err != nil {
 					continue
 				}
-				rttMs := float64(time.Now().UnixNano()-sendNS) / 1e6
+				rttMs := float64(time.Since(p.monoBase).Nanoseconds()-sendNS) / 1e6
 				if rttMs < 0 {
 					rttMs = 0
 				}
 				if sess.tracker != nil {
-					if flippedUp := sess.tracker.recordReply(seq, time.Now(), rttMs); flippedUp {
+					if flippedUp := sess.tracker.recordReply(seq, batchNow, rttMs); flippedUp {
 						p.mu.Lock()
 						ev, switched := p.recomputeActivePeerLocked(sess.peerID)
 						aggUp := p.isPeerUpLocked(sess.peerID)
@@ -758,6 +797,13 @@ func (p *PeerPool) recvLoop() {
 						}
 					}
 				}
+			}
+		}
+
+		if lastSess != nil {
+			lastSess.lastRxNS.Store(batchNowNS)
+			if lastSess.tracker != nil && accRx > 0 {
+				lastSess.tracker.recordRx(accRx)
 			}
 		}
 
@@ -1114,7 +1160,7 @@ func (p *PeerPool) sendProbe(sess *aeadSession, now time.Time) {
 		}
 	}
 	var reqBuf [wire.ProbeFrameSize]byte
-	n, err := wire.EncodeProbe(reqBuf[:], wire.FrameProbeReq, seq, now.UnixNano())
+	n, err := wire.EncodeProbe(reqBuf[:], wire.FrameProbeReq, seq, time.Since(p.monoBase).Nanoseconds())
 	if err == nil {
 		_ = p.sendEncrypted(sess, reqBuf[:n])
 	}

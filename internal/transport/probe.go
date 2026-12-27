@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/soasurs/quiver/internal/control"
 )
 
@@ -31,10 +33,13 @@ type probeTracker struct {
 	consecMisses int
 	nextSeq      uint32
 	pending      map[uint32]time.Time
-	samples      []probeSample
-	txBytes      atomic.Uint64
-	rxBytes      atomic.Uint64
-	lastRateAt   time.Time
+	samples     []probeSample
+	_           cpu.CacheLinePad
+	txBytes     atomic.Uint64
+	_           cpu.CacheLinePad
+	rxBytes     atomic.Uint64
+	_           cpu.CacheLinePad
+	lastRateAt  time.Time
 	lastTxBytes  uint64
 	lastRxBytes  uint64
 	txBps        uint64

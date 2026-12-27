@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -54,6 +55,35 @@ func TestUDPRelayForwardAndReap(t *testing.T) {
 	}
 	if !bytes.Equal(buf[:n], msg) {
 		t.Fatalf("echo mismatch: got %q want %q", buf[:n], msg)
+	}
+
+	// Verify multi-packet burst forwards cleanly with 0 loss.
+	const burst = 100
+	seen := make([]bool, burst)
+	for i := range burst {
+		var pkt [16]byte
+		binary.BigEndian.PutUint32(pkt[0:4], uint32(i))
+		copy(pkt[4:], "burst-echo!!")
+		if _, err := client.Write(pkt[:]); err != nil {
+			t.Fatalf("burst write %d: %v", i, err)
+		}
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := 0
+	for got < burst {
+		n, err := client.Read(buf)
+		if err != nil {
+			t.Fatalf("burst read %d/%d: %v", got, burst, err)
+		}
+		if n != 16 {
+			t.Fatalf("burst pkt len=%d want 16", n)
+		}
+		idx := int(binary.BigEndian.Uint32(buf[0:4]))
+		if idx < 0 || idx >= burst || seen[idx] {
+			t.Fatalf("unexpected/dup burst index %d", idx)
+		}
+		seen[idx] = true
+		got++
 	}
 
 	// Wait for idle reaper to clean up the session.

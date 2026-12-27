@@ -119,6 +119,10 @@ func (w *replayWindow) check(seq uint64) bool {
 func (w *replayWindow) accept(seq uint64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.acceptLocked(seq)
+}
+
+func (w *replayWindow) acceptLocked(seq uint64) bool {
 	if !w.isAllowedLocked(seq) {
 		return false
 	}
@@ -255,6 +259,8 @@ func (s *aeadSession) encryptInPlace(buf []byte, plainLen int) ([]byte, error) {
 
 // decryptInPlace authenticates and decrypts pkt in place, returning the plaintext slice
 // aliasing pkt[aeadHeaderSize : len(pkt)-aeadTagSize].
+// It is single-reader (called solely by PeerPool.recvLoop), so it updates the anti-replay
+// window without locking and leaves lastRxNS updates to the caller's batch-level timestamp.
 func (s *aeadSession) decryptInPlace(pkt []byte) ([]byte, error) {
 	if s.closed.Load() {
 		return nil, errSessionClosed
@@ -263,17 +269,16 @@ func (s *aeadSession) decryptInPlace(pkt []byte) ([]byte, error) {
 		return nil, errBadPacket
 	}
 	counter := binary.BigEndian.Uint64(pkt[4:12])
-	if !s.replay.check(counter) {
+	if !s.replay.isAllowedLocked(counter) {
 		return nil, errReplayPacket
 	}
 	plain, err := s.rxAEAD.Open(pkt[aeadHeaderSize:aeadHeaderSize], pkt[:aeadHeaderSize], pkt[aeadHeaderSize:], pkt[:aeadHeaderSize])
 	if err != nil {
 		return nil, err
 	}
-	if !s.replay.accept(counter) {
+	if !s.replay.acceptLocked(counter) {
 		return nil, errReplayPacket
 	}
-	s.lastRxNS.Store(time.Now().UnixNano())
 	return plain, nil
 }
 
