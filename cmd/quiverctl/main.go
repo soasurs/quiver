@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/soasurs/quiver/internal/pki"
+	"github.com/soasurs/quiver/internal/version"
 )
 
 func main() {
@@ -35,6 +36,8 @@ func main() {
 		runDrain(true, os.Args[2:])
 	case "undrain":
 		runDrain(false, os.Args[2:])
+	case "version", "-version", "--version":
+		fmt.Println(version.String("quiverctl"))
 	default:
 		usage()
 		os.Exit(2)
@@ -50,7 +53,8 @@ func usage() {
   quiverctl topology [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
   quiverctl events [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
   quiverctl drain --id <node_id> [--reason <text>] [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
-  quiverctl undrain --id <node_id> [--reason <text>] [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]`)
+  quiverctl undrain --id <node_id> [--reason <text>] [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
+  quiverctl version`)
 }
 
 func certSerial(certPEM []byte) string {

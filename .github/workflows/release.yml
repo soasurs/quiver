@@ -55,12 +55,32 @@ jobs:
           rm -rf dist
           mkdir -p dist
 
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X github.com/soasurs/quiver/internal/version.Version=${VERSION} -X github.com/soasurs/quiver/internal/version.Commit=${COMMIT} -X github.com/soasurs/quiver/internal/version.Date=${DATE}"
+
           for arch in amd64 arm64; do
             dir="dist/quiver-${TAG}-linux-${arch}"
             mkdir -p "${dir}"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "${dir}/" ./cmd/...
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${dir}/" ./cmd/...
             cp LICENSE README.md "${dir}/"
             tar -C dist -czf "dist/quiver-${TAG}-linux-${arch}.tar.gz" "quiver-${TAG}-linux-${arch}"
+          done
+
+          echo "=== Verifying injected version metadata (linux/amd64) ==="
+          for out in \
+            "$("dist/quiver-${TAG}-linux-amd64/quiver-ctrl" -version)" \
+            "$("dist/quiver-${TAG}-linux-amd64/quiverd" -version)" \
+            "$("dist/quiver-${TAG}-linux-amd64/quiverctl" version)"; do
+            echo "${out}"
+            case "${out}" in
+              *" ${VERSION} "*) ;;
+              *)
+                echo "Expected version ${VERSION} in output: ${out}"
+                exit 1
+                ;;
+            esac
           done
 
           (

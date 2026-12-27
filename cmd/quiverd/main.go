@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -9,11 +10,18 @@ import (
 
 	"github.com/soasurs/quiver/internal/agent"
 	"github.com/soasurs/quiver/internal/pki"
+	"github.com/soasurs/quiver/internal/version"
 )
 
 func main() {
 	cfgPath := flag.String("config", "/etc/quiver/agent.json", "Path to quiverd configuration JSON")
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String("quiverd"))
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -46,6 +54,7 @@ func main() {
 	}
 	ag.Start()
 	attrs := []any{
+		"version", version.Version,
 		"node_id", cfg.NodeID,
 		"name", cfg.Name,
 		"role", cfg.Role,

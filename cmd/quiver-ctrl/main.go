@@ -3,17 +3,25 @@ package main
 import (
 	"encoding/json/v2"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/soasurs/quiver/internal/controller"
+	"github.com/soasurs/quiver/internal/version"
 )
 
 func main() {
 	cfgPath := flag.String("config", "/etc/quiver/controller.json", "Path to controller configuration JSON")
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String("quiver-ctrl"))
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -39,7 +47,7 @@ func main() {
 		os.Exit(1)
 	}
 	srv.Start()
-	logger.Info("quiver-ctrl started", "quic", srv.ListenAddr().String(), "http", srv.HTTPAddr())
+	logger.Info("quiver-ctrl started", "version", version.Version, "quic", srv.ListenAddr().String(), "http", srv.HTTPAddr())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

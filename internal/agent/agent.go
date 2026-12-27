@@ -20,10 +20,9 @@ import (
 	"github.com/soasurs/quiver/internal/pki"
 	"github.com/soasurs/quiver/internal/transport"
 	"github.com/soasurs/quiver/internal/tun"
+	"github.com/soasurs/quiver/internal/version"
 	"github.com/soasurs/quiver/internal/wire"
 )
-
-const Version = "0.1.0"
 
 // Options wires runtime credentials and optional injected TUN device for Agent.
 type Options struct {
@@ -584,7 +583,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 		Role:     a.cfg.Role,
 		Endpoint: ep,
 		Prefixes: a.cfg.Prefixes,
-		Version:  Version,
+		Version:  version.Version,
 	}); err != nil {
 		return err
 	}
