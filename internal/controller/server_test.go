@@ -439,5 +439,46 @@ func TestControllerSecurityHardening(t *testing.T) {
 	if err != nil || authResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected authenticated /api/topology 200, got resp=%v err=%v", authResp, err)
 	}
+	var topoBody map[string]any
+	if err := json.UnmarshalRead(authResp.Body, &topoBody); err != nil {
+		t.Fatalf("decode /api/topology: %v", err)
+	}
 	authResp.Body.Close()
+	for _, field := range []string{"controller_version", "controller_started_at", "agent_meta", "policy"} {
+		if _, ok := topoBody[field]; !ok {
+			t.Fatalf("expected enriched field %q in /api/topology", field)
+		}
+	}
+
+	// 6. Embedded dashboard serves HTML on / with strict CSP, and /api/history enforces auth & validation.
+	dashResp, err := http.Get(baseURL + "/")
+	if err != nil || dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected dashboard GET / 200, got resp=%v err=%v", dashResp, err)
+	}
+	if csp := dashResp.Header.Get("Content-Security-Policy"); csp == "" {
+		t.Fatal("expected Content-Security-Policy header on dashboard /")
+	}
+	dashResp.Body.Close()
+
+	histUnauth, err := http.Get(baseURL + "/api/history")
+	if err != nil || histUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated /api/history 401, got resp=%v err=%v", histUnauth, err)
+	}
+	histUnauth.Body.Close()
+
+	badHistReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/history?pair=bad", nil)
+	badHistReq.Header.Set("Authorization", "Bearer "+apiToken)
+	badHistResp, err := http.DefaultClient.Do(badHistReq)
+	if err != nil || badHistResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid pair /api/history 400, got resp=%v err=%v", badHistResp, err)
+	}
+	badHistResp.Body.Close()
+
+	histReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/history?window=300&pair=1-2", nil)
+	histReq.Header.Set("Authorization", "Bearer "+apiToken)
+	histResp, err := http.DefaultClient.Do(histReq)
+	if err != nil || histResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected authenticated /api/history 200, got resp=%v err=%v", histResp, err)
+	}
+	histResp.Body.Close()
 }

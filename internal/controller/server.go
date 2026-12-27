@@ -24,9 +24,11 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/soasurs/quiver/internal/control"
+	"github.com/soasurs/quiver/internal/dashboard"
 	"github.com/soasurs/quiver/internal/pce"
 	"github.com/soasurs/quiver/internal/pki"
 	"github.com/soasurs/quiver/internal/transport"
+	"github.com/soasurs/quiver/internal/version"
 )
 
 // Config defines the controller configuration file schema.
@@ -105,6 +107,9 @@ type ServerOptions struct {
 
 type agentSession struct {
 	nodeID       uint8
+	version      string
+	connectedAt  time.Time
+	remoteAddr   string
 	stream       *quic.Stream
 	conn         *quic.Conn
 	ctx          context.Context
@@ -117,15 +122,22 @@ type agentSession struct {
 	ackEp        atomic.Uint64
 }
 
-func newAgentSession(parent context.Context, nodeID uint8, stream *quic.Stream, conn *quic.Conn) *agentSession {
+func newAgentSession(parent context.Context, nodeID uint8, agentVersion string, stream *quic.Stream, conn *quic.Conn) *agentSession {
 	ctx, cancel := context.WithCancel(parent)
+	remoteAddr := ""
+	if conn != nil && conn.RemoteAddr() != nil {
+		remoteAddr = conn.RemoteAddr().String()
+	}
 	return &agentSession{
-		nodeID:   nodeID,
-		stream:   stream,
-		conn:     conn,
-		ctx:      ctx,
-		cancel:   cancel,
-		notifyCh: make(chan struct{}, 1),
+		nodeID:      nodeID,
+		version:     agentVersion,
+		connectedAt: time.Now(),
+		remoteAddr:  remoteAddr,
+		stream:      stream,
+		conn:        conn,
+		ctx:         ctx,
+		cancel:      cancel,
+		notifyCh:    make(chan struct{}, 1),
 	}
 }
 
@@ -212,6 +224,7 @@ type Server struct {
 	epoch       atomic.Uint64
 	recompute   chan struct{}
 	peerSyncCh  chan struct{}
+	history     *metricsHistory
 	revoked     map[string]struct{}
 	revokedList []string
 
@@ -293,6 +306,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		startedAt:   time.Now(),
 		recompute:   make(chan struct{}, 1),
 		peerSyncCh:  make(chan struct{}, 1),
+		history:     newMetricsHistory(historyMaxPoints),
 		revoked:     revokedSet,
 		revokedList: revokedList,
 		sessions:    make(map[uint8]*agentSession),
@@ -498,7 +512,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		_ = conn.CloseWithError(1, "node not allowed")
 		return
 	}
-	sess := newAgentSession(s.ctx, reg.NodeID, stream, conn)
+	sess := newAgentSession(s.ctx, reg.NodeID, reg.Version, stream, conn)
 
 	// Send MsgRegisterResp BEFORE publishing sess into s.sessions so no concurrent
 	// PeerSync or FibPush can ever overtake MsgRegisterResp on the control stream.
@@ -664,6 +678,7 @@ func (s *Server) pceLoop() {
 	}
 	defer stopDebounce()
 
+	ticks := 0
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -672,6 +687,7 @@ func (s *Server) pceLoop() {
 			warmupCh = nil
 			s.syncChangedPeers()
 			s.runRecompute()
+			s.history.Record(time.Now(), s.engine.SnapshotLinks())
 		case <-s.peerSyncCh:
 			if debounceTimer == nil {
 				debounceTimer = time.NewTimer(20 * time.Millisecond)
@@ -682,8 +698,12 @@ func (s *Server) pceLoop() {
 			s.syncChangedPeers()
 		case <-s.recompute:
 			s.runRecompute()
-		case <-ticker.C:
+		case now := <-ticker.C:
 			s.runRecompute()
+			ticks++
+			if ticks%5 == 0 {
+				s.history.Record(now, s.engine.SnapshotLinks())
+			}
 		}
 	}
 }
@@ -804,11 +824,22 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /api/topology", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
+		type jsonAgentMeta struct {
+			Version     string    `json:"version,omitempty"`
+			ConnectedAt time.Time `json:"connected_at"`
+			RemoteAddr  string    `json:"remote_addr,omitempty"`
+		}
 		s.mu.RLock()
 		onlineIDs := slices.Sorted(maps.Keys(s.sessions))
 		ackMap := make(map[uint8]uint64, len(s.sessions))
+		agentMeta := make(map[uint8]jsonAgentMeta, len(s.sessions))
 		for id, sess := range s.sessions {
 			ackMap[id] = sess.ackEp.Load()
+			agentMeta[id] = jsonAgentMeta{
+				Version:     sess.version,
+				ConnectedAt: sess.connectedAt,
+				RemoteAddr:  sess.remoteAddr,
+			}
 		}
 		s.mu.RUnlock()
 
@@ -831,16 +862,62 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			})
 		}
 
+		pol := s.engine.Policy()
+		now := time.Now()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"epoch":           s.epoch.Load(),
-			"online_nodes":    uint8sToInts(onlineIDs),
-			"ack_epochs":      ackMap,
+			"controller_version":    version.Version,
+			"controller_commit":     version.Commit,
+			"controller_started_at": s.startedAt,
+			"epoch":                 s.epoch.Load(),
+			"online_nodes":          uint8sToInts(onlineIDs),
+			"auto_drained_nodes":    uint8sToInts(s.engine.SnapshotAutoDrained()),
+			"suspected_nodes":       uint8sToInts(s.engine.SnapshotSuspected(now)),
+			"ack_epochs":            ackMap,
+			"agent_meta":            agentMeta,
+			"policy": map[string]any{
+				"tail_weight":         pol.TailWeight,
+				"jitter_weight":       pol.JitterWeight,
+				"loss_weight":         pol.LossWeight,
+				"max_loss_pct":        pol.MaxLossPct,
+				"load_weight":         pol.LoadWeight,
+				"hysteresis_ratio":    pol.HysteresisRatio,
+				"degrade_confirm_sec": int(pol.DegradeConfirm / time.Second),
+				"hold_down_sec":       int(pol.HoldDown / time.Second),
+			},
 			"nodes":           s.engine.SnapshotNodes(),
 			"links":           s.engine.SnapshotLinks(),
 			"active_families": s.engine.SnapshotActiveFamilies(),
 			"path_policies":   s.engine.SnapshotPathPolicies(),
 			"paths":           paths,
 		})
+	}))
+
+	mux.HandleFunc("GET /api/history", s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		windowSec := 1800
+		if raw := r.URL.Query().Get("window"); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid window"})
+				return
+			}
+			windowSec = min(max(v, 60), 3600)
+		}
+		now := time.Now()
+		resp := map[string]any{
+			"window_sec": windowSec,
+			"total":      s.history.SnapshotTotal(now, windowSec),
+		}
+		if rawPair := r.URL.Query().Get("pair"); rawPair != "" {
+			aStr, bStr, ok := strings.Cut(rawPair, "-")
+			aVal, errA := strconv.ParseUint(aStr, 10, 8)
+			bVal, errB := strconv.ParseUint(bStr, 10, 8)
+			if !ok || errA != nil || errB != nil || aVal == 0 || aVal == 255 || bVal == 0 || bVal == 255 || aVal == bVal {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid pair"})
+				return
+			}
+			resp["series"] = s.history.SnapshotPair(now, uint8(aVal), uint8(bVal), windowSec)
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}))
 
 	mux.HandleFunc("GET /api/events", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
@@ -894,6 +971,8 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"drain":   req.Drain,
 		})
 	}))
+
+	mux.Handle("/", dashboard.Handler())
 
 	return mux
 }

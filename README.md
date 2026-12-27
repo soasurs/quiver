@@ -42,7 +42,7 @@ flowchart LR
 
 | Binary | Role |
 | :--- | :--- |
-| `cmd/quiver-ctrl` | Controller daemon: QUIC mTLS (`ML-DSA-65` + `SecP384r1MLKEM1024`), flat-array hop-DP PCE, debounced diff `PeerSync`, revocation push, and authenticated HTTP/Unix inspection & drain API. |
+| `cmd/quiver-ctrl` | Controller daemon: QUIC mTLS (`ML-DSA-65` + `SecP384r1MLKEM1024`), flat-array hop-DP PCE, debounced diff `PeerSync`, revocation push, embedded zero-framework Web Dashboard, and authenticated HTTP/Unix inspection & drain API. |
 | `cmd/quiverd` | Agent daemon: runs in **Edge** mode (TUN `qv0`, source routing, ICMP/ICMPv6 PTB, optional TCP/UDP `port_forwards`) or **Relay** mode (zero-TUN in-place forwarding, optional transparent UDP `control_relay`). |
 | `cmd/quiverctl` | Operator CLI: `ML-DSA-65` PKI init/issuance/serial lookup, topology/event inspection, and node drain/undrain. |
 

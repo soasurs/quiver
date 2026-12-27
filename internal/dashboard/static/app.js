@@ -1,0 +1,974 @@
+import { AuthRequiredError, getToken, setToken, clearToken, getTopology, getEvents, getHistory, postDrain } from "./api.js";
+import {
+  clearEl, el, pill, pairKey,
+  formatBps, formatMs, formatPct, formatUptime, formatClock, formatAgo,
+  nodeName, formatHopChain, classifyEvent, edgeMetricMap, buildPathBreakdown,
+} from "./format.js";
+import { renderTopology } from "./topology.js";
+import { renderLineChart } from "./charts.js";
+
+const state = {
+  topology: null,
+  events: [],
+  historyTotal: null,
+  historyPair: null,
+  historyWindow: 1800,
+  chartMetric: "rtt", // rtt | bw | loss
+  nodeMap: new Map(),
+  edgeMap: new Map(),
+  onlineSet: new Set(),
+  suspectSet: new Set(),
+  autoDrainSet: new Set(),
+  backupNodeSet: new Set(),
+
+  selection: null, // null | {type:"node",id} | {type:"link",key} | {type:"path",key}
+  activeTab: "paths",
+  filterText: "",
+  eventFilter: "all",
+  sortCol: "",
+  sortAsc: true,
+  pollMs: 5000,
+  timer: null,
+  inFlight: false,
+  pendingDrain: null,
+};
+
+const dom = {
+  ctrlMeta: document.getElementById("ctrl-meta"),
+  liveBadge: document.getElementById("live-badge"),
+  liveLabel: document.getElementById("live-label"),
+  pollSelect: document.getElementById("poll-interval"),
+  btnRefresh: document.getElementById("btn-refresh"),
+  btnTheme: document.getElementById("btn-theme"),
+  btnLogout: document.getElementById("btn-logout"),
+  errorBanner: document.getElementById("error-banner"),
+
+  kpiNodes: document.getElementById("kpi-nodes"),
+  kpiNodesSub: document.getElementById("kpi-nodes-sub"),
+  kpiLinks: document.getElementById("kpi-links"),
+  kpiLinksSub: document.getElementById("kpi-links-sub"),
+  kpiEpoch: document.getElementById("kpi-epoch"),
+  kpiEpochSub: document.getElementById("kpi-epoch-sub"),
+  kpiBw: document.getElementById("kpi-bw"),
+  kpiBwSub: document.getElementById("kpi-bw-sub"),
+
+  pathSelect: document.getElementById("path-select"),
+  btnResetView: document.getElementById("btn-reset-view"),
+  topoSvg: document.getElementById("topology-svg"),
+
+  inspectorTitle: document.getElementById("inspector-title"),
+  inspectorBody: document.getElementById("inspector-body"),
+  btnClearSel: document.getElementById("btn-clear-selection"),
+
+  tabs: Array.from(document.querySelectorAll(".tab")),
+  tableFilter: document.getElementById("table-filter"),
+  eventFilter: document.getElementById("event-filter"),
+  tabContent: document.getElementById("tab-content"),
+
+  authModal: document.getElementById("auth-modal"),
+  authForm: document.getElementById("auth-form"),
+  authInput: document.getElementById("auth-token-input"),
+  authError: document.getElementById("auth-error"),
+
+  drainModal: document.getElementById("drain-modal"),
+  drainForm: document.getElementById("drain-form"),
+  drainTitle: document.getElementById("drain-title"),
+  drainDesc: document.getElementById("drain-desc"),
+  drainReason: document.getElementById("drain-reason-input"),
+  drainError: document.getElementById("drain-error"),
+  drainCancel: document.getElementById("drain-cancel"),
+  drainSubmit: document.getElementById("drain-submit"),
+};
+
+function setLiveStatus(kind, label) {
+  dom.liveBadge.className = `live-badge ${kind}`;
+  dom.liveLabel.textContent = label;
+}
+
+function showError(msg) {
+  if (!msg) {
+    dom.errorBanner.classList.add("hidden");
+    dom.errorBanner.textContent = "";
+    return;
+  }
+  dom.errorBanner.textContent = msg;
+  dom.errorBanner.classList.remove("hidden");
+}
+
+function syncThemeButton() {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  dom.btnTheme.textContent = cur === "dark" ? "Light" : "Dark";
+}
+
+function initTheme() {
+  let saved = "dark";
+  try { saved = window.localStorage.getItem("quiver_theme") || "dark"; } catch {}
+  document.documentElement.setAttribute("data-theme", saved);
+  syncThemeButton();
+}
+
+function indexTopology(topo) {
+  state.nodeMap = new Map();
+  for (const n of topo.nodes || []) state.nodeMap.set(n.node_id, n);
+  state.edgeMap = edgeMetricMap(topo.links || []);
+  state.onlineSet = new Set(topo.online_nodes || []);
+  state.suspectSet = new Set(topo.suspected_nodes || []);
+  state.autoDrainSet = new Set(topo.auto_drained_nodes || []);
+
+  state.backupNodeSet = new Set();
+  if (state.selection?.type === "path") {
+    const p = (topo.paths || []).find((x) => pairKey(x.src_node, x.dst_node) === state.selection.key);
+    if (p) {
+      state.backupNodeSet.add(p.src_node);
+      for (const id of p.backup || []) state.backupNodeSet.add(id);
+    }
+  }
+}
+
+async function fetchAll() {
+  if (state.inFlight) return;
+  state.inFlight = true;
+  try {
+    const pairParam = state.selection?.type === "link" ? state.selection.key : "";
+    const [topo, evResp, histResp] = await Promise.all([
+      getTopology(),
+      getEvents(),
+      getHistory(state.historyWindow, pairParam),
+    ]);
+    state.topology = topo;
+    state.events = evResp?.events || [];
+    state.historyTotal = histResp?.total || [];
+    state.historyPair = pairParam ? (histResp?.series || {}) : null;
+
+    indexTopology(topo);
+    dom.authModal.classList.add("hidden");
+    dom.btnLogout.classList.toggle("hidden", !getToken());
+    showError("");
+    setLiveStatus("ok", `Live · ${formatClock(Date.now() / 1000)}`);
+    renderAll();
+  } catch (err) {
+    if (err instanceof AuthRequiredError) {
+      setLiveStatus("err", "Auth required");
+      dom.authModal.classList.remove("hidden");
+      dom.authInput.focus();
+      return;
+    }
+    setLiveStatus("err", "Error");
+    showError(`Refresh failed: ${err.message}`);
+  } finally {
+    state.inFlight = false;
+  }
+}
+
+async function fetchPairHistoryOnly() {
+  if (state.selection?.type !== "link") return;
+  try {
+    const resp = await getHistory(state.historyWindow, state.selection.key);
+    state.historyTotal = resp?.total || [];
+    state.historyPair = resp?.series || {};
+    renderInspector();
+  } catch (err) {
+    if (err instanceof AuthRequiredError) {
+      dom.authModal.classList.remove("hidden");
+    }
+  }
+}
+
+function schedulePoll() {
+  if (state.timer) {
+    clearInterval(state.timer);
+    state.timer = null;
+  }
+  if (state.pollMs > 0) {
+    state.timer = setInterval(fetchAll, state.pollMs);
+  }
+}
+
+function renderAll() {
+  if (!state.topology) return;
+  renderHeaderAndKPIs();
+  renderPathDropdown();
+  renderTopology(dom.topoSvg, state, {
+    onSelectNode: (id) => select({ type: "node", id }),
+    onSelectLink: (key) => select({ type: "link", key }),
+    onClearSelection: () => select(null),
+  });
+  renderInspector();
+  renderActiveTab();
+}
+
+function renderHeaderAndKPIs() {
+  const topo = state.topology;
+  const ver = topo.controller_version || "dev";
+  const commit = topo.controller_commit && topo.controller_commit !== "none" ? ` (${topo.controller_commit})` : "";
+  const up = formatUptime(topo.controller_started_at);
+  dom.ctrlMeta.textContent = `ctrl ${ver}${commit} · uptime ${up}`;
+
+  const nodes = topo.nodes || [];
+  const onlineCount = state.onlineSet.size;
+  const drainedCount = nodes.filter((n) => n.drain).length;
+  const suspectCount = state.suspectSet.size;
+  dom.kpiNodes.textContent = `${onlineCount} / ${nodes.length}`;
+  const nParts = [];
+  if (drainedCount) nParts.push(`${drainedCount} drained`);
+  if (suspectCount) nParts.push(`${suspectCount} suspect`);
+  const offlineCount = Math.max(0, nodes.length - onlineCount);
+  if (offlineCount) nParts.push(`${offlineCount} offline`);
+  dom.kpiNodesSub.textContent = nParts.length ? nParts.join(" · ") : "All nodes healthy";
+
+  let totalLinks = 0, upLinks = 0, v4Up = 0, v6Up = 0, txSum = 0, rxSum = 0;
+  for (const rep of topo.links || []) {
+    for (const m of rep.links || []) {
+      totalLinks++;
+      txSum += m.tx_bps || 0;
+      rxSum += m.rx_bps || 0;
+      if (m.up) {
+        upLinks++;
+        if ((m.family || "v4") === "v6") v6Up++;
+        else v4Up++;
+      }
+    }
+  }
+  dom.kpiLinks.textContent = `${upLinks} / ${totalLinks}`;
+  dom.kpiLinksSub.textContent = `v4: ${v4Up} up · v6: ${v6Up} up`;
+
+  const epoch = topo.epoch || 0;
+  const epochStr = String(epoch);
+  dom.kpiEpoch.textContent = epochStr.length > 6 ? `…${epochStr.slice(-6)}` : epochStr;
+  dom.kpiEpoch.title = `Epoch ${epoch}`;
+  const ackMap = topo.ack_epochs || {};
+  const edgeNodes = nodes.filter((n) => Array.isArray(n.prefixes) && n.prefixes.length > 0);
+  const converged = edgeNodes.filter((n) => (ackMap[String(n.node_id)] || ackMap[n.node_id] || 0) >= epoch).length;
+  dom.kpiEpochSub.textContent = `${converged} / ${edgeNodes.length} edges converged`;
+
+  dom.kpiBw.textContent = formatBps(txSum + rxSum);
+  dom.kpiBwSub.textContent = `Tx ${formatBps(txSum)} · Rx ${formatBps(rxSum)}`;
+}
+
+function renderPathDropdown() {
+  const paths = state.topology.paths || [];
+  const cur = state.selection?.type === "path" ? state.selection.key : "";
+  clearEl(dom.pathSelect);
+  dom.pathSelect.appendChild(el("option", { value: "", text: "Highlight path…" }));
+  for (const p of paths) {
+    const key = pairKey(p.src_node, p.dst_node);
+    const opt = el("option", {
+      value: key,
+      text: `${nodeName(state.nodeMap, p.src_node)} ↔ ${nodeName(state.nodeMap, p.dst_node)} (${p.cost.toFixed(1)})`,
+    });
+    if (key === cur) opt.selected = true;
+    dom.pathSelect.appendChild(opt);
+  }
+}
+
+function select(sel) {
+  state.selection = sel;
+  if (state.topology) indexTopology(state.topology);
+  dom.btnClearSel.classList.toggle("hidden", !sel);
+  if (sel?.type === "link") {
+    state.historyPair = null;
+    renderAll();
+    fetchPairHistoryOnly();
+    return;
+  }
+  renderAll();
+}
+
+function openDrainModal(node, drain) {
+  state.pendingDrain = { node, drain };
+  dom.drainTitle.textContent = drain ? `Drain ${node.name} (#${node.node_id})?` : `Undrain ${node.name} (#${node.node_id})?`;
+  dom.drainDesc.textContent = drain
+    ? "Traffic will immediately shift away from this node onto backup/alternate paths. Manual drain persists across restarts until undrained."
+    : "This node will become eligible for transit routing again (subject to HoldDown/DegradeConfirm).";
+  dom.drainReason.value = "";
+  dom.drainError.classList.add("hidden");
+  dom.drainSubmit.textContent = drain ? "Drain Node" : "Undrain Node";
+  dom.drainSubmit.className = drain ? "btn btn-warn" : "btn btn-ok";
+  dom.drainModal.classList.remove("hidden");
+  dom.drainReason.focus();
+}
+
+function makeWindowSegmented(onChange) {
+  const seg = el("div", { class: "seg" });
+  for (const [sec, label] of [[900, "15m"], [1800, "30m"], [3600, "1h"]]) {
+    const btn = el("button", {
+      type: "button",
+      class: state.historyWindow === sec ? "active" : "",
+      text: label,
+      onClick: () => {
+        state.historyWindow = sec;
+        onChange();
+      },
+    });
+    seg.appendChild(btn);
+  }
+  return seg;
+}
+
+function renderInspector() {
+  clearEl(dom.inspectorBody);
+  const sel = state.selection;
+  if (!sel) {
+    dom.inspectorTitle.textContent = "Cluster Overview";
+    renderClusterInspector();
+  } else if (sel.type === "node") {
+    const n = state.nodeMap.get(sel.id);
+    dom.inspectorTitle.textContent = n ? `${n.name} (#${n.node_id})` : `Node #${sel.id}`;
+    renderNodeInspector(n);
+  } else if (sel.type === "link") {
+    const [aStr, bStr] = sel.key.split("-");
+    const a = Number(aStr), b = Number(bStr);
+    dom.inspectorTitle.textContent = `${nodeName(state.nodeMap, a)} ↔ ${nodeName(state.nodeMap, b)}`;
+    renderLinkInspector(a, b);
+  } else if (sel.type === "path") {
+    const p = (state.topology.paths || []).find((x) => pairKey(x.src_node, x.dst_node) === sel.key);
+    dom.inspectorTitle.textContent = p
+      ? `Path: ${nodeName(state.nodeMap, p.src_node)} ↔ ${nodeName(state.nodeMap, p.dst_node)}`
+      : "Path Inspector";
+    renderPathInspector(p);
+  }
+}
+
+function renderClusterInspector() {
+  const topo = state.topology;
+
+  // 1h cluster throughput chart
+  const chartBox = el("div", { class: "chart-box" });
+  chartBox.appendChild(el("div", { class: "chart-toolbar" },
+    el("span", { class: "muted", text: "Cluster Throughput" }),
+    makeWindowSegmented(() => fetchAll()),
+  ));
+  const pts = state.historyTotal || [];
+  renderLineChart(chartBox, {
+    formatY: (v) => formatBps(v),
+    series: [
+      { label: "Tx", color: "#38bdf8", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.tx_bps })) },
+      { label: "Rx", color: "#22c55e", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.rx_bps })) },
+    ],
+  });
+  dom.inspectorBody.appendChild(chartBox);
+
+  // PCE policy summary
+  const pol = topo.policy || {};
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "PCE Cost & Hysteresis Policy" }));
+  dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Weights (Tail/Jit/Loss/Load)" }),
+      el("div", { class: "kv-v", text: `${pol.tail_weight ?? 0.5} / ${pol.jitter_weight ?? 1} / ${pol.loss_weight ?? 50} / ${pol.load_weight ?? 20}` })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Max Loss Prune" }),
+      el("div", { class: "kv-v", text: `${pol.max_loss_pct ?? 10}%` })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Hysteresis Ratio" }),
+      el("div", { class: "kv-v", text: `${Math.round((pol.hysteresis_ratio ?? 0.3) * 100)}%` })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "HoldDown / Confirm" }),
+      el("div", { class: "kv-v", text: `${pol.hold_down_sec ?? 60}s / ${pol.degrade_confirm_sec ?? 30}s` })),
+  ));
+
+  // Path policies
+  const pps = topo.path_policies || [];
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: `SR-TE Path Policies (${pps.length})` }));
+  if (!pps.length) {
+    dom.inspectorBody.appendChild(el("div", { class: "muted", text: "No custom via/avoid policies configured." }));
+  } else {
+    const box = el("div", { class: "policy-box" });
+    for (const pp of pps) {
+      const desc = [];
+      if (pp.via?.length) desc.push(`via ${pp.via.map((id) => nodeName(state.nodeMap, id)).join(",")}`);
+      if (pp.avoid?.length) desc.push(`avoid ${pp.avoid.map((id) => nodeName(state.nodeMap, id)).join(",")}`);
+      box.appendChild(el("div", { class: "policy-row" },
+        el("span", { class: "mono", text: `${nodeName(state.nodeMap, pp.src_node)} ↔ ${nodeName(state.nodeMap, pp.dst_node)}` }),
+        el("span", null, el("span", { class: "muted", text: `${desc.join(" · ")} ` }), pill(pp.mode || "prefer", pp.mode === "strict" ? "purple" : "accent")),
+      ));
+    }
+    dom.inspectorBody.appendChild(box);
+  }
+}
+
+function renderNodeInspector(n) {
+  if (!n) return;
+  const topo = state.topology;
+  const online = state.onlineSet.has(n.node_id);
+  const suspect = state.suspectSet.has(n.node_id);
+  const autoDrained = state.autoDrainSet.has(n.node_id);
+  const meta = (topo.agent_meta || {})[String(n.node_id)] || (topo.agent_meta || {})[n.node_id] || null;
+  const ackEp = (topo.ack_epochs || {})[String(n.node_id)] ?? (topo.ack_epochs || {})[n.node_id];
+
+  const badges = el("div");
+  badges.appendChild(pill(online ? "online" : "offline", online ? "ok" : "bad"));
+  badges.appendChild(pill(n.role, n.role === "relay" ? "purple" : "accent"));
+  if (n.standby) badges.appendChild(pill("standby", "dim"));
+  if (n.no_transit) badges.appendChild(pill("no-transit", "dim"));
+  if (n.drain) badges.appendChild(pill(autoDrained ? "auto-drain" : "drain", "warn"));
+  if (suspect) badges.appendChild(pill("suspect", "bad"));
+  dom.inspectorBody.appendChild(badges);
+
+  dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Agent Version" }), el("div", { class: "kv-v", text: meta?.version || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Session Uptime" }), el("div", { class: "kv-v", text: meta?.connected_at ? formatUptime(meta.connected_at) : "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "IPv4 Endpoint" }), el("div", { class: "kv-v", text: n.endpoint || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "IPv6 Endpoint" }), el("div", { class: "kv-v", text: n.endpoint_v6 || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "FIB Ack Epoch" }), el("div", { class: "kv-v", text: ackEp ? `…${String(ackEp).slice(-6)}` : "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Max Transit / Quota" }),
+      el("div", { class: "kv-v", text: `${n.max_transit_bps ? formatBps(n.max_transit_bps) : "∞"} / +${n.quota_penalty || 0}` })),
+  ));
+
+  if (n.prefixes?.length) {
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Advertised Prefixes" }));
+    dom.inspectorBody.appendChild(el("div", { class: "mono muted", text: n.prefixes.join(", ") }));
+  }
+
+  // Paths involving this node (shown from this node's perspective)
+  const paths = (topo.paths || []).filter((p) => p.src_node === n.node_id || p.dst_node === n.node_id);
+  if (paths.length) {
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: `Routes (${paths.length})` }));
+    const list = el("div", { class: "hop-list" });
+    for (const p of paths) {
+      let peerID, fwd, bkp;
+      if (p.src_node === n.node_id) {
+        peerID = p.dst_node;
+        fwd = p.primary || [];
+        bkp = p.backup || [];
+      } else {
+        peerID = p.src_node;
+        fwd = p.primary ? [...p.primary.slice(0, -1).reverse(), p.src_node] : [];
+        bkp = p.backup ? [...p.backup.slice(0, -1).reverse(), p.src_node] : [];
+      }
+      const row = el("div", {
+        class: "hop-row",
+        onClick: () => select({ type: "path", key: pairKey(p.src_node, p.dst_node) }),
+      });
+      row.appendChild(el("div", { class: "hop-row-top" },
+        el("span", { text: `→ ${nodeName(state.nodeMap, peerID)}` }),
+        el("span", { class: "mono muted", text: `cost ${p.cost.toFixed(1)}` }),
+      ));
+      row.appendChild(el("div", { class: "hop-row-sub", text: `pri: ${formatHopChain(state.nodeMap, n.node_id, fwd)}` }));
+      if (bkp.length) {
+        row.appendChild(el("div", { class: "hop-row-sub", text: `bkp: ${formatHopChain(state.nodeMap, n.node_id, bkp)}` }));
+      }
+      list.appendChild(row);
+    }
+    dom.inspectorBody.appendChild(list);
+  }
+
+  // Drain / Undrain action
+  const actions = el("div", { class: "action-bar" });
+  actions.appendChild(el("button", {
+    type: "button",
+    class: n.drain ? "btn btn-ok" : "btn btn-warn",
+    text: n.drain ? "Undrain Node" : "Drain Node",
+    onClick: () => openDrainModal(n, !n.drain),
+  }));
+  dom.inspectorBody.appendChild(actions);
+}
+
+function renderLinkInspector(a, b) {
+  const topo = state.topology;
+  const pk = pairKey(a, b);
+  const activeFam = (topo.active_families || {})[pk] || "v4";
+  const na = nodeName(state.nodeMap, a);
+  const nb = nodeName(state.nodeMap, b);
+
+  // Dual-stack v4 vs v6 cards
+  const famGrid = el("div", { class: "fam-grid" });
+  for (const fam of ["v4", "v6"]) {
+    const ab = state.edgeMap.get(`${a}-${b}-${fam}`);
+    const ba = state.edgeMap.get(`${b}-${a}-${fam}`);
+    if (!ab && !ba) continue;
+    const isAct = activeFam === fam;
+    const up = (!ab || ab.up) && (!ba || ba.up);
+    const p50 = Math.max(ab?.rtt_p50_ms || 0, ba?.rtt_p50_ms || 0);
+    const p95 = Math.max(ab?.rtt_p95_ms || 0, ba?.rtt_p95_ms || 0);
+    const jit = Math.max(ab?.jitter_ms || 0, ba?.jitter_ms || 0);
+    const loss = Math.max(ab?.loss_pct || 0, ba?.loss_pct || 0);
+    const tx = (ab?.tx_bps || 0) + (ba?.tx_bps || 0);
+    const rx = (ab?.rx_bps || 0) + (ba?.rx_bps || 0);
+
+    const card = el("div", { class: `fam-card${isAct ? " active" : ""}` });
+    card.appendChild(el("div", { class: "fam-card-head" },
+      el("strong", { class: "mono", text: fam.toUpperCase() }),
+      el("span", null, pill(up ? "up" : "down", up ? "ok" : "bad"), isAct ? pill("active", "accent") : null),
+    ));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "RTT P50" }), el("span", { text: formatMs(p50) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "RTT P95" }), el("span", { text: formatMs(p95) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Jitter" }), el("span", { text: formatMs(jit) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Loss" }), el("span", { text: formatPct(loss) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Tx / Rx" }), el("span", { text: `${formatBps(tx)} / ${formatBps(rx)}` })));
+    famGrid.appendChild(card);
+  }
+  dom.inspectorBody.appendChild(famGrid);
+
+  // Trend chart
+  const chartBox = el("div", { class: "chart-box" });
+  const metricSeg = el("div", { class: "seg" });
+  for (const [key, label] of [["rtt", "RTT"], ["bw", "Throughput"], ["loss", "Loss/Jit"]]) {
+    metricSeg.appendChild(el("button", {
+      type: "button",
+      class: state.chartMetric === key ? "active" : "",
+      text: label,
+      onClick: () => { state.chartMetric = key; renderInspector(); },
+    }));
+  }
+  chartBox.appendChild(el("div", { class: "chart-toolbar" },
+    metricSeg,
+    makeWindowSegmented(() => fetchPairHistoryOnly()),
+  ));
+
+  const seriesMap = state.historyPair;
+  if (!seriesMap) {
+    chartBox.appendChild(el("div", { class: "chart-empty", text: "Loading history…" }));
+  } else {
+    const sList = [];
+    const k4 = `${a}-${b}-v4`;
+    const k6 = `${a}-${b}-v6`;
+    const r4 = `${b}-${a}-v4`;
+    const r6 = `${b}-${a}-v6`;
+    const p4 = seriesMap[k4] || seriesMap[r4] || [];
+    const p6 = seriesMap[k6] || seriesMap[r6] || [];
+
+    if (state.chartMetric === "rtt") {
+      if (p4.length) {
+        sList.push({ label: "v4 P50", color: "#38bdf8", points: p4.map((p) => ({ ts: p.ts, val: p.rtt_p50_ms })) });
+        sList.push({ label: "v4 P95", color: "#38bdf8", dashed: true, points: p4.map((p) => ({ ts: p.ts, val: p.rtt_p95_ms })) });
+      }
+      if (p6.length) {
+        sList.push({ label: "v6 P50", color: "#a78bfa", points: p6.map((p) => ({ ts: p.ts, val: p.rtt_p50_ms })) });
+        sList.push({ label: "v6 P95", color: "#a78bfa", dashed: true, points: p6.map((p) => ({ ts: p.ts, val: p.rtt_p95_ms })) });
+      }
+      renderLineChart(chartBox, { series: sList, formatY: (v) => `${v.toFixed(1)}ms` });
+    } else if (state.chartMetric === "bw") {
+      if (p4.length) {
+        sList.push({ label: `v4 ${na}→${nb}`, color: "#38bdf8", area: true, points: p4.map((p) => ({ ts: p.ts, val: p.tx_bps })) });
+        sList.push({ label: `v4 ${nb}→${na}`, color: "#22c55e", points: p4.map((p) => ({ ts: p.ts, val: p.rx_bps })) });
+      }
+      if (p6.length) {
+        sList.push({ label: `v6 ${na}→${nb}`, color: "#a78bfa", dashed: true, points: p6.map((p) => ({ ts: p.ts, val: p.tx_bps })) });
+      }
+      renderLineChart(chartBox, { series: sList, formatY: (v) => formatBps(v) });
+    } else {
+      if (p4.length) {
+        sList.push({ label: "v4 Loss%", color: "#ef4444", points: p4.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
+        sList.push({ label: "v4 Jitter", color: "#f59e0b", dashed: true, points: p4.map((p) => ({ ts: p.ts, val: p.jitter_ms })) });
+      }
+      if (p6.length) {
+        sList.push({ label: "v6 Loss%", color: "#ec4899", points: p6.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
+      }
+      renderLineChart(chartBox, { series: sList, formatY: (v) => v.toFixed(2) });
+    }
+  }
+  dom.inspectorBody.appendChild(chartBox);
+
+  // Per-direction quick stats
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Directions" }));
+  const dirs = el("div", { class: "hop-list" });
+  for (const [from, to] of [[a, b], [b, a]]) {
+    for (const fam of ["v4", "v6"]) {
+      const m = state.edgeMap.get(`${from}-${to}-${fam}`);
+      if (!m) continue;
+      dirs.appendChild(el("div", { class: "hop-row" },
+        el("div", { class: "hop-row-top" },
+          el("span", { text: `${nodeName(state.nodeMap, from)} → ${nodeName(state.nodeMap, to)} (${fam})` }),
+          pill(m.up ? "up" : "down", m.up ? "ok" : "bad"),
+        ),
+        el("div", { class: "hop-row-sub", text: `p50=${formatMs(m.rtt_p50_ms)} p95=${formatMs(m.rtt_p95_ms)} jit=${formatMs(m.jitter_ms)} loss=${formatPct(m.loss_pct)}` }),
+      ));
+    }
+  }
+  dom.inspectorBody.appendChild(dirs);
+}
+
+function renderPathInspector(p) {
+  if (!p) return;
+  const topo = state.topology;
+  const bd = buildPathBreakdown(p.src_node, p.primary, state.edgeMap, state.nodeMap, topo.active_families, topo.policy);
+
+  dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Primary Cost (PCE)" }), el("div", { class: "kv-v", text: p.cost.toFixed(2) })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Hops" }), el("div", { class: "kv-v", text: String((p.primary || []).length) })),
+  ));
+
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Primary Path" }));
+  dom.inspectorBody.appendChild(el("div", { class: "mono", text: formatHopChain(state.nodeMap, p.src_node, p.primary) }));
+
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Backup Path (Local FRR)" }));
+  dom.inspectorBody.appendChild(el("div", { class: "mono muted", text: p.backup?.length ? formatHopChain(state.nodeMap, p.src_node, p.backup) : "None (no node-disjoint backup)" }));
+
+  const pp = (topo.path_policies || []).find((x) => pairKey(x.src_node, x.dst_node) === pairKey(p.src_node, p.dst_node));
+  if (pp) {
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Matched Policy" }));
+    const bits = [];
+    if (pp.via?.length) bits.push(`via ${pp.via.map((id) => nodeName(state.nodeMap, id)).join(" → ")}`);
+    if (pp.avoid?.length) bits.push(`avoid ${pp.avoid.map((id) => nodeName(state.nodeMap, id)).join(", ")}`);
+    dom.inspectorBody.appendChild(el("div", null, pill(pp.mode || "prefer", pp.mode === "strict" ? "purple" : "accent"), el("span", { class: "mono", text: bits.join(" · ") })));
+  }
+
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Hop Cost Breakdown" }));
+  const list = el("div", { class: "hop-list" });
+  for (const h of bd.hops) {
+    const row = el("div", {
+      class: "hop-row",
+      onClick: () => select({ type: "link", key: pairKey(h.from, h.to) }),
+    });
+    row.appendChild(el("div", { class: "hop-row-top" },
+      el("span", { text: `${nodeName(state.nodeMap, h.from)} → ${nodeName(state.nodeMap, h.to)} (${h.family})` }),
+      el("span", { class: "mono", text: h.cost.toFixed(2) }),
+    ));
+    if (h.info) {
+      const parts = [
+        `rtt=${h.info.rtt.toFixed(1)}`,
+        `tail=+${h.info.tailTerm.toFixed(1)}`,
+        `jit=+${h.info.jitterTerm.toFixed(1)}`,
+        `loss=+${h.info.lossTerm.toFixed(1)}`,
+        `load=+${h.info.loadTerm.toFixed(1)}`,
+      ];
+      if (h.quota) parts.push(`quota=+${h.quota}`);
+      row.appendChild(el("div", { class: "hop-row-sub", text: parts.join(" · ") }));
+    }
+    list.appendChild(row);
+  }
+  dom.inspectorBody.appendChild(list);
+}
+
+function renderActiveTab() {
+  clearEl(dom.tabContent);
+  dom.eventFilter.classList.toggle("hidden", state.activeTab !== "events");
+  if (state.activeTab === "paths") renderPathsTable();
+  else if (state.activeTab === "links") renderLinksTable();
+  else if (state.activeTab === "nodes") renderNodesTable();
+  else if (state.activeTab === "events") renderEventsTable();
+}
+
+function renderPathsTable() {
+  const topo = state.topology;
+  const q = state.filterText.trim().toLowerCase();
+  const rows = (topo.paths || []).filter((p) => {
+    if (!q) return true;
+    const text = `${formatHopChain(state.nodeMap, p.src_node, p.primary)} ${formatHopChain(state.nodeMap, p.src_node, p.backup)}`.toLowerCase();
+    return text.includes(q);
+  });
+
+  if (!rows.length) {
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No paths match the filter." }));
+    return;
+  }
+
+  const table = el("table", { class: "data-table" });
+  table.appendChild(el("thead", null, el("tr", null,
+    el("th", { text: "Pair" }),
+    el("th", { text: "Primary Path" }),
+    el("th", { text: "Backup Path (FRR)" }),
+    el("th", { text: "Policy" }),
+    el("th", { class: "num", text: "Cost" }),
+  )));
+  const tbody = el("tbody");
+  for (const p of rows) {
+    const pk = pairKey(p.src_node, p.dst_node);
+    const pp = (topo.path_policies || []).find((x) => pairKey(x.src_node, x.dst_node) === pk);
+    const selected = state.selection?.type === "path" && state.selection.key === pk;
+    const tr = el("tr", {
+      class: selected ? "selected" : "",
+      onClick: () => select({ type: "path", key: pk }),
+    });
+    tr.appendChild(el("td", { class: "mono", text: `${nodeName(state.nodeMap, p.src_node)} ↔ ${nodeName(state.nodeMap, p.dst_node)}` }));
+    tr.appendChild(el("td", { class: "path-chip", text: formatHopChain(state.nodeMap, p.src_node, p.primary) }));
+    tr.appendChild(el("td", { class: "path-chip muted", text: p.backup?.length ? formatHopChain(state.nodeMap, p.src_node, p.backup) : "—" }));
+    const polCell = el("td");
+    if (pp) {
+      polCell.appendChild(pill(pp.mode || "prefer", pp.mode === "strict" ? "purple" : "accent"));
+      if (pp.via?.length) polCell.appendChild(el("span", { class: "mono muted", text: `via ${pp.via.map((id) => nodeName(state.nodeMap, id)).join(",")}` }));
+      if (pp.avoid?.length) polCell.appendChild(el("span", { class: "mono muted", text: ` avoid ${pp.avoid.map((id) => nodeName(state.nodeMap, id)).join(",")}` }));
+    } else {
+      polCell.textContent = "—";
+    }
+    tr.appendChild(polCell);
+    tr.appendChild(el("td", { class: "num", text: p.cost.toFixed(2) }));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  dom.tabContent.appendChild(table);
+}
+
+function sortableHeader(label, col, cls = "") {
+  const arrow = state.sortCol === col ? (state.sortAsc ? " ↑" : " ↓") : "";
+  return el("th", {
+    class: `sortable ${cls}`,
+    text: `${label}${arrow}`,
+    onClick: () => {
+      if (state.sortCol === col) state.sortAsc = !state.sortAsc;
+      else { state.sortCol = col; state.sortAsc = col === "link" || col === "family"; }
+      renderActiveTab();
+    },
+  });
+}
+
+function renderLinksTable() {
+  const topo = state.topology;
+  const q = state.filterText.trim().toLowerCase();
+  const af = topo.active_families || {};
+  let rows = [];
+  for (const rep of topo.links || []) {
+    for (const m of rep.links || []) {
+      const fam = m.family || "v4";
+      const pk = pairKey(rep.node_id, m.peer_id);
+      const fromName = nodeName(state.nodeMap, rep.node_id);
+      const toName = nodeName(state.nodeMap, m.peer_id);
+      if (q && !`${fromName} ${toName} ${fam}`.toLowerCase().includes(q)) continue;
+      rows.push({
+        pk,
+        from: rep.node_id,
+        to: m.peer_id,
+        link: `${fromName} → ${toName}`,
+        family: fam,
+        active: af[pk] === fam,
+        up: m.up,
+        p50: m.rtt_p50_ms || 0,
+        p95: m.rtt_p95_ms || 0,
+        jit: m.jitter_ms || 0,
+        loss: m.loss_pct || 0,
+        tx: m.tx_bps || 0,
+        rx: m.rx_bps || 0,
+      });
+    }
+  }
+  if (!rows.length) {
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No links match the filter." }));
+    return;
+  }
+
+  if (state.sortCol) {
+    const col = state.sortCol;
+    const mul = state.sortAsc ? 1 : -1;
+    rows.sort((a, b) => {
+      const va = a[col], vb = b[col];
+      if (typeof va === "string") return va.localeCompare(vb) * mul;
+      return ((va || 0) - (vb || 0)) * mul;
+    });
+  }
+
+  const table = el("table", { class: "data-table" });
+  table.appendChild(el("thead", null, el("tr", null,
+    sortableHeader("Directed Link", "link"),
+    sortableHeader("Fam", "family"),
+    el("th", { text: "Status" }),
+    sortableHeader("P50", "p50", "num"),
+    sortableHeader("P95", "p95", "num"),
+    sortableHeader("Jitter", "jit", "num"),
+    sortableHeader("Loss", "loss", "num"),
+    sortableHeader("Tx", "tx", "num"),
+    sortableHeader("Rx", "rx", "num"),
+  )));
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const selected = state.selection?.type === "link" && state.selection.key === r.pk;
+    const tr = el("tr", {
+      class: selected ? "selected" : "",
+      onClick: () => select({ type: "link", key: r.pk }),
+    });
+    tr.appendChild(el("td", { class: "mono", text: r.link }));
+    tr.appendChild(el("td", null, pill(r.family, r.active ? "accent" : "dim")));
+    tr.appendChild(el("td", null, pill(r.up ? "up" : "down", r.up ? "ok" : "bad")));
+    tr.appendChild(el("td", { class: "num", text: formatMs(r.p50) }));
+    tr.appendChild(el("td", { class: "num", text: formatMs(r.p95) }));
+    tr.appendChild(el("td", { class: "num", text: formatMs(r.jit) }));
+    tr.appendChild(el("td", { class: "num", text: formatPct(r.loss) }));
+    tr.appendChild(el("td", { class: "num", text: formatBps(r.tx) }));
+    tr.appendChild(el("td", { class: "num", text: formatBps(r.rx) }));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  dom.tabContent.appendChild(table);
+}
+
+function renderNodesTable() {
+  const topo = state.topology;
+  const q = state.filterText.trim().toLowerCase();
+  const nodes = (topo.nodes || []).filter((n) => {
+    if (!q) return true;
+    return `${n.node_id} ${n.name} ${n.role} ${(n.prefixes || []).join(" ")}`.toLowerCase().includes(q);
+  });
+  const table = el("table", { class: "data-table" });
+  table.appendChild(el("thead", null, el("tr", null,
+    el("th", { text: "ID" }),
+    el("th", { text: "Name" }),
+    el("th", { text: "Role" }),
+    el("th", { text: "State" }),
+    el("th", { text: "Version" }),
+    el("th", { text: "Endpoints" }),
+    el("th", { text: "Prefixes" }),
+    el("th", { text: "Action" }),
+  )));
+  const tbody = el("tbody");
+  for (const n of nodes) {
+    const online = state.onlineSet.has(n.node_id);
+    const suspect = state.suspectSet.has(n.node_id);
+    const autoDrained = state.autoDrainSet.has(n.node_id);
+    const meta = (topo.agent_meta || {})[String(n.node_id)] || (topo.agent_meta || {})[n.node_id] || null;
+    const selected = state.selection?.type === "node" && state.selection.id === n.node_id;
+
+    const tr = el("tr", {
+      class: selected ? "selected" : "",
+      onClick: () => select({ type: "node", id: n.node_id }),
+    });
+    tr.appendChild(el("td", { class: "mono", text: String(n.node_id) }));
+    tr.appendChild(el("td", { class: "mono", text: n.name }));
+    tr.appendChild(el("td", null, pill(n.role, n.role === "relay" ? "purple" : "accent")));
+
+    const stCell = el("td");
+    stCell.appendChild(pill(online ? "online" : "offline", online ? "ok" : "bad"));
+    if (n.standby) stCell.appendChild(pill("standby", "dim"));
+    if (n.drain) stCell.appendChild(pill(autoDrained ? "auto-drain" : "drain", "warn"));
+    if (suspect) stCell.appendChild(pill("suspect", "bad"));
+    tr.appendChild(stCell);
+
+    tr.appendChild(el("td", { class: "mono muted", text: meta?.version || "—" }));
+    tr.appendChild(el("td", { class: "mono muted", text: [n.endpoint, n.endpoint_v6].filter(Boolean).join(" / ") || "—" }));
+    tr.appendChild(el("td", { class: "mono muted", text: (n.prefixes || []).join(", ") || "—" }));
+    tr.appendChild(el("td", null, el("button", {
+      type: "button",
+      class: `btn btn-sm ${n.drain ? "btn-ok" : "btn-warn"}`,
+      text: n.drain ? "Undrain" : "Drain",
+      onClick: (ev) => {
+        ev.stopPropagation();
+        openDrainModal(n, !n.drain);
+      },
+    })));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  dom.tabContent.appendChild(table);
+}
+
+function renderEventsTable() {
+  const q = state.filterText.trim().toLowerCase();
+  const cat = state.eventFilter;
+  const rows = state.events.filter((ev) => {
+    const cls = classifyEvent(ev.reason);
+    if (cat !== "all" && cls !== cat) return false;
+    if (!q) return true;
+    const text = `${ev.reason} ${nodeName(state.nodeMap, ev.src_node)} ${nodeName(state.nodeMap, ev.dst_node)}`.toLowerCase();
+    return text.includes(q);
+  });
+
+  if (!rows.length) {
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No events match the filter." }));
+    return;
+  }
+
+  const table = el("table", { class: "data-table" });
+  table.appendChild(el("thead", null, el("tr", null,
+    el("th", { text: "Time" }),
+    el("th", { text: "Scope" }),
+    el("th", { text: "Transition" }),
+    el("th", { text: "Reason" }),
+  )));
+  const tbody = el("tbody");
+  for (const ev of rows) {
+    const cls = classifyEvent(ev.reason);
+    const scope = ev.dst_node
+      ? `${nodeName(state.nodeMap, ev.src_node)} ↔ ${nodeName(state.nodeMap, ev.dst_node)}`
+      : nodeName(state.nodeMap, ev.src_node);
+    const trans = ev.old_path || ev.new_path
+      ? `${ev.old_path ? formatHopChain(state.nodeMap, ev.src_node, ev.old_path) : "∅"} → ${ev.new_path ? formatHopChain(state.nodeMap, ev.src_node, ev.new_path) : "∅"}`
+      : "—";
+    const tr = el("tr", { class: `event-row-${cls}` });
+    tr.appendChild(el("td", { class: "mono", title: ev.timestamp, text: `${formatClock(ev.timestamp)} `, }, el("span", { class: "dim", text: formatAgo(ev.timestamp) })));
+    tr.appendChild(el("td", { class: "mono", text: scope }));
+    tr.appendChild(el("td", { class: "path-chip muted", text: trans }));
+    tr.appendChild(el("td", { text: ev.reason }));
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  dom.tabContent.appendChild(table);
+}
+
+// Event bindings
+dom.pollSelect.addEventListener("change", () => {
+  state.pollMs = Number(dom.pollSelect.value);
+  schedulePoll();
+});
+dom.btnRefresh.addEventListener("click", () => fetchAll());
+dom.btnTheme.addEventListener("click", () => {
+  const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try { window.localStorage.setItem("quiver_theme", next); } catch {}
+  syncThemeButton();
+});
+dom.btnLogout.addEventListener("click", () => {
+  clearToken();
+  dom.btnLogout.classList.add("hidden");
+  fetchAll();
+});
+dom.pathSelect.addEventListener("change", () => {
+  const val = dom.pathSelect.value;
+  select(val ? { type: "path", key: val } : null);
+});
+dom.btnResetView.addEventListener("click", () => select(null));
+dom.btnClearSel.addEventListener("click", () => select(null));
+
+for (const tab of dom.tabs) {
+  tab.addEventListener("click", () => {
+    state.activeTab = tab.dataset.tab;
+    state.sortCol = "";
+    for (const t of dom.tabs) t.classList.toggle("active", t === tab);
+    renderActiveTab();
+  });
+}
+dom.tableFilter.addEventListener("input", () => {
+  state.filterText = dom.tableFilter.value;
+  renderActiveTab();
+});
+dom.eventFilter.addEventListener("change", () => {
+  state.eventFilter = dom.eventFilter.value;
+  renderActiveTab();
+});
+
+dom.authForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const tok = dom.authInput.value.trim();
+  if (!tok) return;
+  dom.authError.classList.add("hidden");
+  setToken(tok);
+  try {
+    await getTopology();
+    dom.authInput.value = "";
+    dom.authModal.classList.add("hidden");
+    dom.btnLogout.classList.remove("hidden");
+    await fetchAll();
+  } catch (err) {
+    clearToken();
+    dom.authError.textContent = err instanceof AuthRequiredError ? "Invalid bearer token." : err.message;
+    dom.authError.classList.remove("hidden");
+  }
+});
+
+dom.drainCancel.addEventListener("click", () => {
+  dom.drainModal.classList.add("hidden");
+  state.pendingDrain = null;
+});
+dom.drainForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!state.pendingDrain) return;
+  const { node, drain } = state.pendingDrain;
+  dom.drainError.classList.add("hidden");
+  try {
+    await postDrain(node.node_id, drain, dom.drainReason.value.trim());
+    dom.drainModal.classList.add("hidden");
+    state.pendingDrain = null;
+    await fetchAll();
+  } catch (err) {
+    dom.drainError.textContent = err.message;
+    dom.drainError.classList.remove("hidden");
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    if (!dom.drainModal.classList.contains("hidden")) {
+      dom.drainModal.classList.add("hidden");
+      state.pendingDrain = null;
+    } else if (state.selection) {
+      select(null);
+    }
+  }
+});
+
+initTheme();
+fetchAll();
+schedulePoll();

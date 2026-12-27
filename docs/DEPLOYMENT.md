@@ -75,6 +75,17 @@ openssl rand -hex 32
 
 When run locally as root, `quiverctl` automatically reads `http_auth_token` from `/etc/quiver/controller.json`. For remote or unprivileged use, pass `--token` or set `QUIVER_API_TOKEN`.
 
+### Embedded Web Dashboard
+
+`quiver-ctrl` serves a built-in zero-framework web dashboard directly on `http_addr` (no external CDN, no npm build step). Access it safely over SSH port forwarding:
+
+```bash
+ssh -L 9090:127.0.0.1:9090 <controller-host>
+# Open http://127.0.0.1:9090 and enter http_auth_token (stored only in sessionStorage)
+```
+
+The dashboard visualizes the interactive role-layered topology, active IPv4/IPv6 underlay links, SR-TE primary/backup paths with hop-by-hop cost breakdowns, 1-hour in-memory trends (`/api/history`), event timeline, and confirmed node drain/undrain controls. All `/api/*` endpoints remain protected by `http_auth_token`.
+
 ## 4. MTU Sizing & Real-PMTU Verification
 
 Quiver adds **`64 B`** overhead over IPv4 and **`84 B`** over IPv6 (`MaxPlaintextSize = 1380 B`, max inner IP `1372 B`).

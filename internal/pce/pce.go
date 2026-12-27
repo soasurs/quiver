@@ -936,6 +936,47 @@ func (e *Engine) PeersFor(nodeID uint8) []control.PeerInfo {
 	return peers
 }
 
+// Policy returns the active scoring and hysteresis policy.
+func (e *Engine) Policy() Policy {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.policy
+}
+
+// SnapshotAutoDrained returns sorted node IDs currently in auto-drain state.
+func (e *Engine) SnapshotAutoDrained() []uint8 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.autoDrained) == 0 {
+		return nil
+	}
+	out := make([]uint8, 0, len(e.autoDrained))
+	for id, active := range e.autoDrained {
+		if active {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SnapshotSuspected returns sorted node IDs currently marked suspected down at now.
+func (e *Engine) SnapshotSuspected(now time.Time) []uint8 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.suspectUntil) == 0 {
+		return nil
+	}
+	var out []uint8
+	for id, until := range e.suspectUntil {
+		if now.Before(until) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // SnapshotNodes returns copies of all known nodes sorted by NodeID.
 func (e *Engine) SnapshotNodes() []NodeSpec {
 	e.mu.Lock()

@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quiver SDN Dashboard</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="2" y="2" width="24" height="24" rx="6" fill="none" stroke="currentColor" stroke-width="2"/>
+          <path d="M8 18 L14 8 L20 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="14" cy="18" r="2.4" fill="currentColor"/>
+        </svg>
+        <div class="brand-text">
+          <div class="brand-title">Quiver <span class="brand-sub">SDN Control Plane</span></div>
+          <div class="brand-meta" id="ctrl-meta">connecting…</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="live-badge" id="live-badge" title="Polling status">
+          <span class="live-dot"></span>
+          <span id="live-label">Idle</span>
+        </div>
+
+        <label class="ctrl-group" title="Auto-refresh interval">
+          <span class="sr-only">Refresh interval</span>
+          <select id="poll-interval" class="select-sm">
+            <option value="2000">2s</option>
+            <option value="5000" selected>5s</option>
+            <option value="10000">10s</option>
+            <option value="0">Paused</option>
+          </select>
+        </label>
+
+        <button type="button" id="btn-refresh" class="btn btn-sm" title="Refresh now">Refresh</button>
+        <button type="button" id="btn-theme" class="btn btn-sm" title="Toggle theme">Light</button>
+        <button type="button" id="btn-logout" class="btn btn-sm btn-ghost hidden" title="Clear session token">Sign Out</button>
+      </div>
+    </header>
+
+    <section class="kpi-strip" aria-label="Cluster health summary">
+      <div class="kpi-card">
+        <div class="kpi-label">Nodes Online</div>
+        <div class="kpi-value" id="kpi-nodes">—</div>
+        <div class="kpi-sub" id="kpi-nodes-sub">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active Links</div>
+        <div class="kpi-value" id="kpi-links">—</div>
+        <div class="kpi-sub" id="kpi-links-sub">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">FIB Convergence</div>
+        <div class="kpi-value mono" id="kpi-epoch">—</div>
+        <div class="kpi-sub" id="kpi-epoch-sub">—</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Cluster Throughput</div>
+        <div class="kpi-value" id="kpi-bw">—</div>
+        <div class="kpi-sub" id="kpi-bw-sub">Tx + Rx aggregate</div>
+      </div>
+    </section>
+
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <main class="workspace">
+      <section class="panel topology-panel">
+        <div class="panel-head">
+          <h2>Topology &amp; SR-TE Paths</h2>
+          <div class="panel-tools">
+            <select id="path-select" class="select-sm" aria-label="Highlight edge-to-edge path">
+              <option value="">Highlight path…</option>
+            </select>
+            <button type="button" id="btn-reset-view" class="btn btn-sm btn-ghost">Reset</button>
+          </div>
+        </div>
+        <div class="topology-wrap">
+          <svg id="topology-svg" viewBox="0 0 860 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Interactive network topology"></svg>
+        </div>
+        <div class="topology-legend">
+          <span><i class="leg-line leg-primary"></i> Primary path</span>
+          <span><i class="leg-line leg-backup"></i> Backup (FRR)</span>
+          <span><i class="leg-line leg-ok"></i> Healthy</span>
+          <span><i class="leg-line leg-warn"></i> Degraded</span>
+          <span><i class="leg-line leg-down"></i> Down</span>
+          <span><i class="leg-line leg-standby"></i> Standby relay</span>
+        </div>
+      </section>
+
+      <aside class="panel inspector-panel" id="inspector-panel">
+        <div class="panel-head">
+          <h2 id="inspector-title">Cluster Overview</h2>
+          <button type="button" id="btn-clear-selection" class="btn btn-sm btn-ghost hidden">Overview</button>
+        </div>
+        <div class="inspector-body" id="inspector-body"></div>
+      </aside>
+    </main>
+
+    <section class="panel bottom-panel">
+      <div class="tabs-bar">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab active" role="tab" data-tab="paths">Paths &amp; Policies</button>
+          <button type="button" class="tab" role="tab" data-tab="links">Underlay Links</button>
+          <button type="button" class="tab" role="tab" data-tab="nodes">Nodes</button>
+          <button type="button" class="tab" role="tab" data-tab="events">Events</button>
+        </div>
+        <div class="tabs-tools">
+          <input type="search" id="table-filter" class="input-sm" placeholder="Filter…">
+          <select id="event-filter" class="select-sm hidden" aria-label="Filter event category">
+            <option value="all">All events</option>
+            <option value="fail">Failures / Suspect</option>
+            <option value="drain">Drain / Undrain</option>
+            <option value="recover">Recovery / Family</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap" id="tab-content"></div>
+    </section>
+  </div>
+
+  <!-- Auth overlay (shown on 401; token stored only in sessionStorage) -->
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form class="modal-card" id="auth-form">
+      <h3 id="auth-title">Controller Authentication</h3>
+      <p class="modal-desc">Enter the <code>http_auth_token</code> configured on <code>quiver-ctrl</code>. The token is kept only in this tab's <code>sessionStorage</code>.</p>
+      <label class="field">
+        <span>Bearer Token</span>
+        <input type="password" id="auth-token-input" class="input-full" autocomplete="off" required placeholder="Paste http_auth_token">
+      </label>
+      <div id="auth-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary">Connect</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Drain / Undrain confirmation modal -->
+  <div id="drain-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drain-title">
+    <form class="modal-card" id="drain-form">
+      <h3 id="drain-title">Confirm Node Action</h3>
+      <p class="modal-desc" id="drain-desc"></p>
+      <label class="field">
+        <span>Reason (optional)</span>
+        <input type="text" id="drain-reason-input" class="input-full" maxlength="160" placeholder="e.g. maintenance">
+      </label>
+      <div id="drain-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button type="button" id="drain-cancel" class="btn">Cancel</button>
+        <button type="submit" id="drain-submit" class="btn btn-warn">Confirm</button>
+      </div>
+    </form>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>
