@@ -349,6 +349,7 @@ function renderClusterInspector() {
     el("span", { class: "muted", text: t("insp.clusterBw") }),
     makeWindowSegmented(() => fetchAll()),
   ));
+  dom.inspectorBody.appendChild(chartBox);
   const pts = state.historyTotal || [];
   renderLineChart(chartBox, {
     formatY: (v) => formatBps(v),
@@ -357,7 +358,6 @@ function renderClusterInspector() {
       { label: t("th.rx"), color: "#22c55e", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.rx_bps })) },
     ],
   });
-  dom.inspectorBody.appendChild(chartBox);
 
   // PCE policy summary
   const pol = topo.policy || {};
@@ -523,6 +523,7 @@ function renderLinkInspector(a, b) {
     metricSeg,
     makeWindowSegmented(() => fetchPairHistoryOnly()),
   ));
+  dom.inspectorBody.appendChild(chartBox);
 
   const seriesMap = state.historyPair;
   if (!seriesMap) {
@@ -566,7 +567,6 @@ function renderLinkInspector(a, b) {
       renderLineChart(chartBox, { series: sList, formatY: (v) => v.toFixed(2) });
     }
   }
-  dom.inspectorBody.appendChild(chartBox);
 
   // Per-direction quick stats
   dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.directions") }));

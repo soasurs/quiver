@@ -53,7 +53,7 @@ export function renderLineChart(container, { series, formatY, emptyText }) {
   });
   const maxLabelLen = yTicks.reduce((m, tick) => Math.max(m, tick.label.length), 0);
 
-  const W = Math.max(360, Math.round((container.clientWidth || 460) - 20));
+  const W = Math.max(300, Math.round((container.clientWidth || 460) - 20));
   const H = 150;
   const padL = Math.max(58, Math.ceil(maxLabelLen * 6.5) + 12);
   const padR = 12;
@@ -135,9 +135,18 @@ export function renderLineChart(container, { series, formatY, emptyText }) {
   };
 
   overlay.addEventListener("mousemove", (ev) => {
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    let relX;
+    const ctm = svg.getScreenCTM();
+    if (ctm) {
+      const pt = svg.createSVGPoint();
+      pt.x = ev.clientX;
+      pt.y = ev.clientY;
+      relX = pt.matrixTransform(ctm.inverse()).x;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      relX = ((ev.clientX - rect.left) / rect.width) * W;
+    }
     const frac = Math.min(1, Math.max(0, (relX - padL) / pw));
     const targetTS = minT + frac * (maxT - minT);
 
@@ -159,7 +168,8 @@ export function renderLineChart(container, { series, formatY, emptyText }) {
     const boxRect = container.getBoundingClientRect();
     const px = ev.clientX - boxRect.left;
     const left = px > boxRect.width * 0.58 ? px - tooltip.offsetWidth - 12 : px + 12;
-    tooltip.style.left = `${Math.max(4, left)}px`;
+    const maxLeft = Math.max(4, boxRect.width - tooltip.offsetWidth - 4);
+    tooltip.style.left = `${Math.min(maxLeft, Math.max(4, left))}px`;
     tooltip.style.top = "34px";
   });
 
