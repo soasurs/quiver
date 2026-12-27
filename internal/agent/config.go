@@ -27,6 +27,7 @@ type ControlRelayConfig struct {
 	ListenAddr     string `json:"listen_addr,omitempty"`
 	TargetAddr     string `json:"target_addr,omitempty"`
 	IdleTimeoutSec int    `json:"idle_timeout_sec,omitzero"`
+	MaxSessions    int    `json:"max_sessions,omitzero"`
 }
 
 // Config is the disk configuration for quiverd.
@@ -44,6 +45,7 @@ type Config struct {
 	CAPath            string             `json:"ca_path"`
 	CertPath          string             `json:"cert_path"`
 	KeyPath           string             `json:"key_path"`
+	RevokedSerials    []string           `json:"revoked_serials,omitempty"`
 	FIBCachePath      string             `json:"fib_cache_path,omitempty"`
 	ReportIntervalSec int                `json:"report_interval_sec,omitzero"`
 	ProbeIntervalMs   int                `json:"probe_interval_ms,omitzero"`

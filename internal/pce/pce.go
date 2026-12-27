@@ -456,11 +456,44 @@ func (e *Engine) UpsertNode(spec NodeSpec) {
 }
 
 // UpdateNodeRuntime updates dynamic registration fields (endpoint, prefixes, role, name) while preserving policy fields.
-func (e *Engine) UpdateNodeRuntime(nodeID uint8, name string, role control.Role, endpoint string, prefixes []string) {
+// HasNode reports whether nodeID exists in the engine configuration.
+func (e *Engine) HasNode(nodeID uint8) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.nodes[nodeID]
+	return ok
+}
+
+// NodeCount returns the number of nodes currently registered in the engine.
+func (e *Engine) NodeCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.nodes)
+}
+
+func (e *Engine) isListenerLocked(nodeID uint8) bool {
+	if len(e.allowed) == 0 {
+		return true
+	}
+	for _, l := range e.allowed {
+		if l.Listener == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateNodeRuntime updates runtime metadata for a node during registration.
+// When the engine already has configured nodes, unknown node IDs are rejected (returns false),
+// and pre-configured Name, Role, Prefixes, and Endpoint fields are NEVER overwritten by agents.
+func (e *Engine) UpdateNodeRuntime(nodeID uint8, name string, role control.Role, endpoint string, prefixes []string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n, ok := e.nodes[nodeID]
 	if !ok {
+		if len(e.nodes) > 0 {
+			return false
+		}
 		e.nodes[nodeID] = &NodeSpec{
 			NodeID:   nodeID,
 			Name:     name,
@@ -468,20 +501,18 @@ func (e *Engine) UpdateNodeRuntime(nodeID uint8, name string, role control.Role,
 			Endpoint: endpoint,
 			Prefixes: slices.Clone(prefixes),
 		}
-		return
+		return true
 	}
-	if name != "" {
+	if n.Name == "" && name != "" {
 		n.Name = name
 	}
-	if role != "" {
+	if n.Role == "" && role != "" {
 		n.Role = role
 	}
-	if endpoint != "" {
+	if n.Endpoint == "" && endpoint != "" && e.isListenerLocked(nodeID) {
 		n.Endpoint = endpoint
 	}
-	if len(prefixes) > 0 {
-		n.Prefixes = slices.Clone(prefixes)
-	}
+	return true
 }
 
 // SetAllowedLinks replaces the permitted underlay peer adjacencies and their dial directions.

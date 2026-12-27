@@ -13,10 +13,13 @@ import (
 )
 
 const (
-	defaultRelayIdleTimeout = 60 * time.Second
-	relayBufSize            = 4096
-	relayControlUpstreamBuf = 512 * 1024
-	relayDataUpstreamBuf    = 1024 * 1024
+	defaultRelayIdleTimeout   = 60 * time.Second
+	relayBufSize              = 2048
+	relayUpBatchSize          = 16
+	relayControlUpstreamBuf   = 256 * 1024
+	relayDataUpstreamBuf      = 512 * 1024
+	defaultControlMaxSessions = 128
+	defaultDataMaxSessions    = 512
 )
 
 // UDPRelayConfig configures a transparent UDP relay used to forward encrypted QUIC control traffic.
@@ -26,6 +29,7 @@ type UDPRelayConfig struct {
 	FWMark      int
 	ControlQoS  bool
 	IdleTimeout time.Duration
+	MaxSessions int
 	Logger      *slog.Logger
 }
 
@@ -64,6 +68,13 @@ func NewUDPRelay(cfg UDPRelayConfig) (*UDPRelay, error) {
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultRelayIdleTimeout
+	}
+	if cfg.MaxSessions <= 0 {
+		if cfg.ControlQoS {
+			cfg.MaxSessions = defaultControlMaxSessions
+		} else {
+			cfg.MaxSessions = defaultDataMaxSessions
+		}
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -210,6 +221,22 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 	if sess, ok := r.sessions[clientAddr]; ok && !sess.closed.Load() {
 		return sess, nil
 	}
+	if r.cfg.MaxSessions > 0 && len(r.sessions) >= r.cfg.MaxSessions {
+		var oldestKey netip.AddrPort
+		var oldest *relaySession
+		for k, s := range r.sessions {
+			if oldest == nil || s.lastActive.Load() < oldest.lastActive.Load() {
+				oldestKey = k
+				oldest = s
+			}
+		}
+		if oldest != nil {
+			oldest.closed.Store(true)
+			oldest.cancel()
+			_ = oldest.upstream.Close()
+			delete(r.sessions, oldestKey)
+		}
+	}
 	bindAddr := "0.0.0.0:0"
 	if r.targetAddr.Addr().Is6() {
 		bindAddr = "[::]:0"
@@ -252,16 +279,16 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 			r.mu.Unlock()
 			_ = upstream.Close()
 		}()
-		var rxBufs [MaxBatchSize][]byte
+		var rxBufs [relayUpBatchSize][]byte
 		for i := range rxBufs {
 			rxBufs[i] = make([]byte, relayBufSize)
 		}
-		var rxSizes [MaxBatchSize]int
-		var rxAddrs [MaxBatchSize]netip.AddrPort
+		var rxSizes [relayUpBatchSize]int
+		var rxAddrs [relayUpBatchSize]netip.AddrPort
 		var rxState rxBatchState
 		var txState txBatchState
-		var outPkts [MaxBatchSize][]byte
-		var outAddrs [MaxBatchSize]netip.AddrPort
+		var outPkts [relayUpBatchSize][]byte
+		var outAddrs [relayUpBatchSize]netip.AddrPort
 		for i := range outAddrs {
 			outAddrs[i] = sess.clientAddr
 		}

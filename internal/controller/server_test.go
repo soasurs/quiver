@@ -254,3 +254,156 @@ func TestRegisterRespBeforePeerSyncRace(t *testing.T) {
 		t.Fatalf("expected 0 redundant PeerSync pushes when static peer list did not change, got %d", got)
 	}
 }
+
+func TestControllerSecurityHardening(t *testing.T) {
+	caPEM, caKeyPEM, err := pki.GenerateCA("Test Sec CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	ctrlCert, ctrlKey, err := pki.IssueControllerCert(caPEM, caKeyPEM, []string{pki.ControllerDNSName}, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueControllerCert: %v", err)
+	}
+	c1, k1, _ := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "n1", 24*time.Hour)
+	c2, k2, _ := pki.IssueNodeCert(caPEM, caKeyPEM, 2, "n2", 24*time.Hour)
+	cRev, kRev, _ := pki.IssueNodeCert(caPEM, caKeyPEM, 3, "n3", 24*time.Hour)
+	cRogue, kRogue, _ := pki.IssueNodeCert(caPEM, caKeyPEM, 99, "rogue", 24*time.Hour)
+
+	_, leafRev, _, err := pki.LoadIdentity(caPEM, cRev, kRev)
+	if err != nil {
+		t.Fatalf("LoadIdentity rev: %v", err)
+	}
+	revSerial := pki.FormatSerial(leafRev.SerialNumber)
+
+	const apiToken = "super-secret-test-token-123456"
+	srv, err := NewServer(ServerOptions{
+		ListenAddr:     "127.0.0.1:0",
+		HTTPAddr:       "127.0.0.1:0",
+		HTTPAuthToken:  apiToken,
+		CAPEM:          caPEM,
+		CertPEM:        ctrlCert,
+		KeyPEM:         ctrlKey,
+		RevokedSerials: []string{revSerial},
+		Warmup:         50 * time.Millisecond,
+		Policy:         pce.DefaultPolicy(),
+		Nodes: []pce.NodeSpec{
+			{NodeID: 1, Name: "n1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444", Prefixes: []string{"10.200.1.0/24"}},
+			{NodeID: 2, Name: "n2", Role: control.RoleRelay, Endpoint: "203.0.113.2:9444"},
+			{NodeID: 3, Name: "n3", Role: control.RoleOversea, Endpoint: "203.0.113.3:9444", Prefixes: []string{"10.200.3.0/24"}},
+		},
+		AllowedLinks: []pce.LinkSpec{
+			{Dialer: 2, Listener: 1},
+			{Dialer: 2, Listener: 3},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := srv.ListenAddr().String()
+
+	dialAndRegister := func(cPEM, kPEM []byte, req control.RegisterReq) (*quic.Conn, *quic.Stream, control.RegisterResp, error) {
+		tlsCfg, err := pki.LoadClientTLSConfig(caPEM, cPEM, kPEM, pki.ControllerDNSName, pki.ControlALPN)
+		if err != nil {
+			return nil, nil, control.RegisterResp{}, err
+		}
+		conn, err := quic.DialAddr(ctx, addr, tlsCfg, &quic.Config{KeepAlivePeriod: 10 * time.Second, MaxIdleTimeout: 30 * time.Second})
+		if err != nil {
+			return nil, nil, control.RegisterResp{}, err
+		}
+		stream, err := conn.OpenStreamSync(ctx)
+		if err != nil {
+			_ = conn.CloseWithError(0, "err")
+			return nil, nil, control.RegisterResp{}, err
+		}
+		if err := control.WriteMessage(stream, control.MsgRegister, req); err != nil {
+			_ = conn.CloseWithError(0, "err")
+			return nil, nil, control.RegisterResp{}, err
+		}
+		env, err := control.ReadEnvelope(stream)
+		if err != nil {
+			_ = conn.CloseWithError(0, "err")
+			return nil, nil, control.RegisterResp{}, err
+		}
+		resp, err := control.DecodePayload[control.RegisterResp](env)
+		return conn, stream, resp, err
+	}
+
+	// 1. Revoked certificate rejected.
+	if _, _, resp, err := dialAndRegister(cRev, kRev, control.RegisterReq{NodeID: 3, Name: "n3", Role: control.RoleOversea}); err == nil && resp.Accepted {
+		t.Fatal("expected revoked certificate to be rejected")
+	}
+
+	// 2. Unconfigured node ID (99) rejected even with valid CA-signed cert.
+	if conn, _, resp, err := dialAndRegister(cRogue, kRogue, control.RegisterReq{NodeID: 99, Name: "rogue", Role: control.RoleOversea}); err == nil {
+		_ = conn.CloseWithError(0, "done")
+		if resp.Accepted {
+			t.Fatal("expected unconfigured node 99 to be rejected")
+		}
+	}
+
+	// 3. Node 2 tries to hijack prefixes/role/endpoint on register -> must be ignored.
+	conn2, stream2, resp2, err := dialAndRegister(c2, k2, control.RegisterReq{
+		NodeID:   2,
+		Name:     "hijack",
+		Role:     control.RoleOversea,
+		Endpoint: "198.51.100.99:9999",
+		Prefixes: []string{"10.200.1.1/32"},
+	})
+	if err != nil || !resp2.Accepted {
+		t.Fatalf("node 2 register failed: resp=%+v err=%v", resp2, err)
+	}
+	defer conn2.CloseWithError(0, "done")
+	if len(resp2.RevokedSerials) != 1 || resp2.RevokedSerials[0] != revSerial {
+		t.Fatalf("expected revoked_serials=[%s] in RegisterResp, got %v", revSerial, resp2.RevokedSerials)
+	}
+	for _, n := range srv.engine.SnapshotNodes() {
+		if n.NodeID == 2 {
+			if n.Role != control.RoleRelay || n.Endpoint != "203.0.113.2:9444" || len(n.Prefixes) != 0 || n.Name != "n2" {
+				t.Fatalf("node 2 hijacked static config: %+v", n)
+			}
+		}
+	}
+
+	// 4. Node 2 tries cross-node MsgNodeDrain on node 1 -> must be rejected; self-drain on node 2 -> allowed.
+	_ = control.WriteMessage(stream2, control.MsgNodeDrain, control.NodeDrain{NodeID: 1, Drain: true, Reason: "attack"})
+	_ = control.WriteMessage(stream2, control.MsgNodeDrain, control.NodeDrain{NodeID: 2, Drain: true, Reason: "maint"})
+	time.Sleep(100 * time.Millisecond)
+	for _, n := range srv.engine.SnapshotNodes() {
+		if n.NodeID == 1 && n.Drain {
+			t.Fatal("cross-node MsgNodeDrain must not drain node 1")
+		}
+		if n.NodeID == 2 && !n.Drain {
+			t.Fatal("expected self MsgNodeDrain to drain node 2")
+		}
+	}
+	_ = c1
+	_ = k1
+
+	// 5. HTTP API auth enforcement (/healthz remains 200).
+	baseURL := "http://" + srv.HTTPAddr().String()
+	healthResp, err := http.Get(baseURL + "/healthz")
+	if err != nil || healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got resp=%v err=%v", healthResp, err)
+	}
+	healthResp.Body.Close()
+
+	unauthResp, err := http.Get(baseURL + "/api/topology")
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated /api/topology 401, got resp=%v err=%v", unauthResp, err)
+	}
+	unauthResp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/topology", nil)
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	authResp, err := http.DefaultClient.Do(req)
+	if err != nil || authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected authenticated /api/topology 200, got resp=%v err=%v", authResp, err)
+	}
+	authResp.Body.Close()
+}

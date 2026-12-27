@@ -53,9 +53,13 @@ const (
 	hsChunkHeaderSize = 20 // [0,0,0,0][magic0,magic1][msgType][0][hsID 8B][idx 2B][cnt 2B]
 	hsMaxChunkPayload = 1100
 	hsMaxChunks       = 32
-	hsMaxPending      = 64
+	hsMaxPending      = 256
+	hsMaxPendingPerIP = 4
 	hsReassembleTTL   = 5 * time.Second
 	hsTimestampSkew   = 120 * time.Second
+	hsRateLimitWindow = 10 * time.Second
+	hsRateLimitMax    = 20
+	hsRateLimitMaxIPs = 1024
 	initReplayTTL     = 5 * time.Minute
 	initReplayMaxSize = 1024
 
@@ -74,6 +78,7 @@ var (
 	errBadHandshake  = errors.New("transport: invalid handshake message")
 	errClockSkew     = errors.New("transport: handshake timestamp outside skew window")
 	errInitReplayed  = errors.New("transport: replayed handshake init")
+	errCertRevoked   = errors.New("transport: peer certificate revoked")
 	errSessionClosed = errors.New("transport: session closed")
 )
 
@@ -163,6 +168,7 @@ func (w *replayWindow) acceptLocked(seq uint64) bool {
 // aeadSession represents one authenticated AES-256-GCM directional session pair.
 type aeadSession struct {
 	peerID     uint8
+	peerSerial string
 	familySlot uint8
 	rxSID      uint32
 	txSID      uint32
@@ -285,7 +291,7 @@ func (s *aeadSession) decryptInPlace(pkt []byte) ([]byte, error) {
 // Handshake chunk framing and bounded reassembly.
 
 type hsChunkKey struct {
-	addr    string
+	addr    netip.AddrPort
 	hsID    uint64
 	msgType uint8
 }
@@ -298,12 +304,16 @@ type hsReassembly struct {
 }
 
 type hsReassembler struct {
-	mu      sync.Mutex
-	pending map[hsChunkKey]*hsReassembly
+	mu       sync.Mutex
+	pending  map[hsChunkKey]*hsReassembly
+	ipCounts map[netip.Addr]int
 }
 
 func newHSReassembler() *hsReassembler {
-	return &hsReassembler{pending: make(map[hsChunkKey]*hsReassembly)}
+	return &hsReassembler{
+		pending:  make(map[hsChunkKey]*hsReassembly),
+		ipCounts: make(map[netip.Addr]int),
+	}
 }
 
 func splitHandshakeChunks(hsID uint64, msgType uint8, payload []byte) [][]byte {
@@ -330,7 +340,39 @@ func splitHandshakeChunks(hsID uint64, msgType uint8, payload []byte) [][]byte {
 	return chunks
 }
 
-func (r *hsReassembler) add(addr string, pkt []byte, now time.Time) (msgType uint8, hsID uint64, full []byte, ok bool) {
+func (r *hsReassembler) deleteLocked(k hsChunkKey) {
+	delete(r.pending, k)
+	ip := k.addr.Addr().Unmap()
+	if c := r.ipCounts[ip]; c <= 1 {
+		delete(r.ipCounts, ip)
+	} else {
+		r.ipCounts[ip] = c - 1
+	}
+}
+
+func (r *hsReassembler) evictOneLocked(matchIP netip.Addr, filterByIP bool) {
+	var victim hsChunkKey
+	var victimAt time.Time
+	victimSingle := false
+	found := false
+	for k, v := range r.pending {
+		if filterByIP && k.addr.Addr().Unmap() != matchIP {
+			continue
+		}
+		isSingle := v.received <= 1
+		if !found || (isSingle && !victimSingle) || (isSingle == victimSingle && v.createdAt.Before(victimAt)) {
+			victim = k
+			victimAt = v.createdAt
+			victimSingle = isSingle
+			found = true
+		}
+	}
+	if found {
+		r.deleteLocked(victim)
+	}
+}
+
+func (r *hsReassembler) add(addr netip.AddrPort, pkt []byte, now time.Time) (msgType uint8, hsID uint64, full []byte, ok bool) {
 	if len(pkt) < hsChunkHeaderSize+1 {
 		return 0, 0, nil, false
 	}
@@ -352,21 +394,27 @@ func (r *hsReassembler) add(addr string, pkt []byte, now time.Time) (msgType uin
 		return 0, 0, nil, false
 	}
 
-	key := hsChunkKey{addr: addr, hsID: hsID, msgType: msgType}
+	normAddr := normalizeAddrPort(addr)
+	ip := normAddr.Addr().Unmap()
+	key := hsChunkKey{addr: normAddr, hsID: hsID, msgType: msgType}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked(now)
 
 	entry, exists := r.pending[key]
 	if !exists {
+		if r.ipCounts[ip] >= hsMaxPendingPerIP {
+			r.evictOneLocked(ip, true)
+		}
 		if len(r.pending) >= hsMaxPending {
-			return 0, 0, nil, false
+			r.evictOneLocked(netip.Addr{}, false)
 		}
 		entry = &hsReassembly{
 			chunks:    make([][]byte, cnt),
 			createdAt: now,
 		}
 		r.pending[key] = entry
+		r.ipCounts[ip]++
 	} else if len(entry.chunks) != cnt {
 		return 0, 0, nil, false
 	}
@@ -382,7 +430,7 @@ func (r *hsReassembler) add(addr string, pkt []byte, now time.Time) (msgType uin
 		return 0, 0, nil, false
 	}
 
-	delete(r.pending, key)
+	r.deleteLocked(key)
 	full = make([]byte, 0, entry.totalLen)
 	for _, c := range entry.chunks {
 		full = append(full, c...)
@@ -400,7 +448,72 @@ func (r *hsReassembler) pruneLocked(now time.Time) {
 	cutoff := now.Add(-hsReassembleTTL)
 	for k, v := range r.pending {
 		if v.createdAt.Before(cutoff) {
-			delete(r.pending, k)
+			r.deleteLocked(k)
+		}
+	}
+}
+
+type hsRateEntry struct {
+	windowStart time.Time
+	count       int
+}
+
+type hsRateLimiter struct {
+	mu      sync.Mutex
+	entries map[netip.Addr]*hsRateEntry
+}
+
+func newHSRateLimiter() *hsRateLimiter {
+	return &hsRateLimiter{entries: make(map[netip.Addr]*hsRateEntry)}
+}
+
+func (l *hsRateLimiter) allow(ip netip.Addr, now time.Time) bool {
+	ip = ip.Unmap()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ent, ok := l.entries[ip]; ok {
+		if now.Sub(ent.windowStart) >= hsRateLimitWindow {
+			ent.windowStart = now
+			ent.count = 1
+			return true
+		}
+		if ent.count >= hsRateLimitMax {
+			return false
+		}
+		ent.count++
+		return true
+	}
+	if len(l.entries) >= hsRateLimitMaxIPs {
+		l.pruneLocked(now)
+		if len(l.entries) >= hsRateLimitMaxIPs {
+			var oldestIP netip.Addr
+			var oldestAt time.Time
+			first := true
+			for k, v := range l.entries {
+				if first || v.windowStart.Before(oldestAt) {
+					oldestIP = k
+					oldestAt = v.windowStart
+					first = false
+				}
+			}
+			delete(l.entries, oldestIP)
+		}
+	}
+	l.entries[ip] = &hsRateEntry{windowStart: now, count: 1}
+	return true
+}
+
+func (l *hsRateLimiter) prune(now time.Time) {
+	l.mu.Lock()
+	l.pruneLocked(now)
+	l.mu.Unlock()
+}
+
+func (l *hsRateLimiter) pruneLocked(now time.Time) {
+	cutoff := now.Add(-hsRateLimitWindow)
+	for k, v := range l.entries {
+		if v.windowStart.Before(cutoff) {
+			delete(l.entries, k)
 		}
 	}
 }
@@ -628,6 +741,7 @@ func deriveSessionKeys(initBody, respBody, ssP384, ssMLKEM []byte) (txI2R, txR2I
 	transcript := th.Sum(nil)
 
 	ikm := make([]byte, 0, len(ssP384)+len(ssMLKEM))
+	defer clear(ikm)
 	ikm = append(ikm, ssP384...)
 	ikm = append(ikm, ssMLKEM...)
 
@@ -635,14 +749,17 @@ func deriveSessionKeys(initBody, respBody, ssP384, ssMLKEM []byte) (txI2R, txR2I
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(prk)
 	keyI2R, err := hkdf.Expand(sha512.New384, prk, "quiver-v2-i2r", 32)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(keyI2R)
 	keyR2I, err := hkdf.Expand(sha512.New384, prk, "quiver-v2-r2i", 32)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(keyR2I)
 	bI2R, err := aes.NewCipher(keyI2R)
 	if err != nil {
 		return nil, nil, err
@@ -736,6 +853,7 @@ func processHandshakeInit(
 	leafCert *x509.Certificate,
 	privKey *mldsa.PrivateKey,
 	replayCache *initReplayCache,
+	revoked map[string]struct{},
 	allowPeer func(uint8) bool,
 	now time.Time,
 ) (sess *aeadSession, respChunks [][]byte, err error) {
@@ -784,9 +902,12 @@ func processHandshakeInit(
 	}
 	initBody := payload[:bodyEnd]
 
-	_, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, initID)
+	peerCert, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, initID)
 	if err != nil || certNodeID != initID {
 		return nil, nil, fmt.Errorf("transport: init cert verify failed: %w", err)
+	}
+	if pki.IsSerialRevoked(peerCert, revoked) {
+		return nil, nil, errCertRevoked
 	}
 	digest := initSignDigest(initBody)
 	if err := mldsa.Verify(peerPub, digest[:], sig, nil); err != nil {
@@ -841,17 +962,20 @@ func processHandshakeInit(
 	respFull := appendU32Bytes(append([]byte(nil), respBody...), respSig)
 
 	aI2R, aR2I, err := deriveSessionKeys(initBody, respBody, ssP384, ssMLKEM)
+	clear(ssP384)
+	clear(ssMLKEM)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	sess = &aeadSession{
-		peerID:    initID,
-		rxSID:     respSID,
-		txSID:     initSID,
-		rxAEAD:    aI2R,
-		txAEAD:    aR2I,
-		createdAt: now,
+		peerID:     initID,
+		peerSerial: pki.FormatSerial(peerCert.SerialNumber),
+		rxSID:      respSID,
+		txSID:      initSID,
+		rxAEAD:     aI2R,
+		txAEAD:     aR2I,
+		createdAt:  now,
 	}
 	sess.lastRxNS.Store(now.UnixNano())
 	return sess, splitHandshakeChunks(hsID, hsMsgResp, respFull), nil
@@ -862,6 +986,7 @@ func processHandshakeResp(
 	payload []byte,
 	localID uint8,
 	caPool *x509.CertPool,
+	revoked map[string]struct{},
 	now time.Time,
 ) (*aeadSession, error) {
 	if len(payload) < 44 {
@@ -903,9 +1028,12 @@ func processHandshakeResp(
 	}
 	respBody := payload[:bodyEnd]
 
-	_, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, respID)
+	peerCert, peerPub, certNodeID, err := pki.VerifyPeerCert(caPool, certDER, respID)
 	if err != nil || certNodeID != respID {
 		return nil, fmt.Errorf("transport: resp cert verify failed: %w", err)
+	}
+	if pki.IsSerialRevoked(peerCert, revoked) {
+		return nil, errCertRevoked
 	}
 	respDigest := respSignDigest(pending.initBody, respBody)
 	if err := mldsa.Verify(peerPub, respDigest[:], sig, nil); err != nil {
@@ -926,17 +1054,20 @@ func processHandshakeResp(
 	}
 
 	aI2R, aR2I, err := deriveSessionKeys(pending.initBody, respBody, ssP384, ssMLKEM)
+	clear(ssP384)
+	clear(ssMLKEM)
 	if err != nil {
 		return nil, err
 	}
 
 	sess := &aeadSession{
-		peerID:    respID,
-		rxSID:     pending.initSID,
-		txSID:     respSID,
-		rxAEAD:    aR2I,
-		txAEAD:    aI2R,
-		createdAt: now,
+		peerID:     respID,
+		peerSerial: pki.FormatSerial(peerCert.SerialNumber),
+		rxSID:      pending.initSID,
+		txSID:      respSID,
+		rxAEAD:     aR2I,
+		txAEAD:     aI2R,
+		createdAt:  now,
 	}
 	sess.lastRxNS.Store(now.UnixNano())
 	return sess, nil

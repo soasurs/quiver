@@ -112,10 +112,11 @@ func New(opts Options) (*Agent, error) {
 		NodeID:        cfg.NodeID,
 		ListenAddr:    cfg.ListenAddr,
 		FWMark:        cfg.FWMark,
-		CAPEM:         opts.CAPEM,
-		CertPEM:       opts.CertPEM,
-		KeyPEM:        opts.KeyPEM,
-		ProbeInterval: cfg.probeInterval(),
+		CAPEM:          opts.CAPEM,
+		CertPEM:        opts.CertPEM,
+		KeyPEM:         opts.KeyPEM,
+		RevokedSerials: cfg.RevokedSerials,
+		ProbeInterval:  cfg.probeInterval(),
 		Logger:        logger.With("component", "pool"),
 		OnDataBatch:   a.handleIncomingBatch,
 		OnLinkChange: func(peerID uint8, up bool) {
@@ -146,6 +147,7 @@ func New(opts Options) (*Agent, error) {
 			FWMark:      cfg.FWMark,
 			ControlQoS:  true,
 			IdleTimeout: idle,
+			MaxSessions: cfg.ControlRelay.MaxSessions,
 			Logger:      logger.With("component", "ctrl_relay"),
 		})
 		if err != nil {
@@ -540,6 +542,11 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 	if !resp.Accepted {
 		return fmt.Errorf("registration rejected: %s", resp.Reason)
 	}
+	if len(resp.RevokedSerials) > 0 {
+		if err := a.pool.SetRevokedSerials(resp.RevokedSerials); err != nil {
+			a.logger.Warn("invalid revoked_serials in register_resp", "err", err)
+		}
+	}
 	a.pool.SyncPeers(resp.Peers)
 	a.logger.Info("registered with controller", "addr", ctrlAddr, "peers", len(resp.Peers), "epoch", resp.Epoch)
 
@@ -612,6 +619,11 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			case control.MsgPeerSync:
 				ps, err := control.DecodePayload[control.PeerSync](env)
 				if err == nil {
+					if ps.RevokedSerials != nil {
+						if err := a.pool.SetRevokedSerials(ps.RevokedSerials); err != nil {
+							a.logger.Warn("invalid revoked_serials in peer_sync", "err", err)
+						}
+					}
 					a.pool.SyncPeers(ps.Peers)
 				}
 			case control.MsgFibPush:

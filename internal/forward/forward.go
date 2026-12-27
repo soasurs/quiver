@@ -16,6 +16,8 @@ import (
 
 const (
 	defaultUDPIdleTimeout = 300 * time.Second
+	defaultMaxTCPConns    = 2048
+	defaultMaxUDPSessions = 512
 	tcpDialTimeout        = 5 * time.Second
 	tcpKeepAlive          = 30 * time.Second
 )
@@ -27,11 +29,14 @@ type Rule struct {
 	Target         string `json:"target"`
 	Proto          string `json:"proto,omitempty"`            // "tcp", "udp", or "tcp+udp" (default)
 	IdleTimeoutSec int    `json:"idle_timeout_sec,omitzero"`  // UDP idle timeout (default 300s)
+	MaxTCPConns    int    `json:"max_tcp_conns,omitzero"`     // Concurrent TCP limit (default 2048)
+	MaxUDPSessions int    `json:"max_udp_sessions,omitzero"`  // Active UDP session limit (default 512)
 }
 
 type tcpForwarder struct {
 	rule Rule
 	ln   net.Listener
+	sem  chan struct{}
 }
 
 // Manager owns all configured TCP listeners and UDP relays.
@@ -89,7 +94,15 @@ func NewManager(rules []Rule, fwmark int, logger *slog.Logger) (*Manager, error)
 				cleanup()
 				return nil, fmt.Errorf("forward: rule[%d] TCP listen %q: %w", i, r.Listen, err)
 			}
-			m.tcpFwds = append(m.tcpFwds, &tcpForwarder{rule: r, ln: ln})
+			maxConns := r.MaxTCPConns
+			if maxConns <= 0 {
+				maxConns = defaultMaxTCPConns
+			}
+			m.tcpFwds = append(m.tcpFwds, &tcpForwarder{
+				rule: r,
+				ln:   ln,
+				sem:  make(chan struct{}, maxConns),
+			})
 		}
 
 		if proto == "udp" || proto == "tcp+udp" {
@@ -97,11 +110,16 @@ func NewManager(rules []Rule, fwmark int, logger *slog.Logger) (*Manager, error)
 			if r.IdleTimeoutSec > 0 {
 				idle = time.Duration(r.IdleTimeoutSec) * time.Second
 			}
+			maxSess := r.MaxUDPSessions
+			if maxSess <= 0 {
+				maxSess = defaultMaxUDPSessions
+			}
 			ur, err := transport.NewUDPRelay(transport.UDPRelayConfig{
 				ListenAddr:  r.Listen,
 				TargetAddr:  r.Target,
 				FWMark:      fwmark,
 				IdleTimeout: idle,
+				MaxSessions: maxSess,
 				Logger:      logger.With("rule", r.Name, "proto", "udp"),
 			})
 			if err != nil {
@@ -169,9 +187,16 @@ func (m *Manager) acceptTCP(tf *tcpForwarder) {
 			m.logger.Warn("TCP accept error", "name", tf.rule.Name, "err", err)
 			continue
 		}
-		m.wg.Go(func() {
-			m.pipeTCP(client, tf.rule)
-		})
+		select {
+		case tf.sem <- struct{}{}:
+			m.wg.Go(func() {
+				defer func() { <-tf.sem }()
+				m.pipeTCP(client, tf.rule)
+			})
+		default:
+			_ = client.Close()
+			m.logger.Warn("TCP forward connection limit reached", "name", tf.rule.Name, "limit", cap(tf.sem))
+		}
 	}
 }
 

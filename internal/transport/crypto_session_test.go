@@ -2,8 +2,10 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -213,7 +215,7 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildHandshakeInit bad CA: %v", err)
 	}
-	if _, _, err := processHandshakeInit(badPend.hsID, reassembleFull(badPend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, now); err == nil {
+	if _, _, err := processHandshakeInit(badPend.hsID, reassembleFull(badPend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, nil, now); err == nil {
 		t.Fatal("expected wrong CA init to be rejected")
 	}
 
@@ -224,7 +226,7 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 	}
 	tamperPayload := reassembleFull(tamperPend.rawChunks)
 	tamperPayload[len(tamperPayload)-1] ^= 0xFF
-	if _, _, err := processHandshakeInit(tamperPend.hsID, tamperPayload, 2, caPool, leaf2, priv2, newInitReplayCache(), nil, now); err == nil {
+	if _, _, err := processHandshakeInit(tamperPend.hsID, tamperPayload, 2, caPool, leaf2, priv2, newInitReplayCache(), nil, nil, now); err == nil {
 		t.Fatal("expected tampered init signature to be rejected")
 	}
 
@@ -233,7 +235,7 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildHandshakeInit wrong dst: %v", err)
 	}
-	if _, _, err := processHandshakeInit(wrongDstPend.hsID, reassembleFull(wrongDstPend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, now); err == nil {
+	if _, _, err := processHandshakeInit(wrongDstPend.hsID, reassembleFull(wrongDstPend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, nil, now); err == nil {
 		t.Fatal("expected wrong expectedRespID init to be rejected")
 	}
 
@@ -242,7 +244,7 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildHandshakeInit stale: %v", err)
 	}
-	if _, _, err := processHandshakeInit(stalePend.hsID, reassembleFull(stalePend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, now); !errors.Is(err, errClockSkew) {
+	if _, _, err := processHandshakeInit(stalePend.hsID, reassembleFull(stalePend.rawChunks), 2, caPool, leaf2, priv2, newInitReplayCache(), nil, nil, now); !errors.Is(err, errClockSkew) {
 		t.Fatalf("expected errClockSkew for stale init, got %v", err)
 	}
 
@@ -253,10 +255,10 @@ func TestHandshakeSecurityRejections(t *testing.T) {
 		t.Fatalf("buildHandshakeInit valid: %v", err)
 	}
 	validPayload := reassembleFull(validPend.rawChunks)
-	if _, _, err := processHandshakeInit(validPend.hsID, validPayload, 2, caPool, leaf2, priv2, rc, nil, now); err != nil {
+	if _, _, err := processHandshakeInit(validPend.hsID, validPayload, 2, caPool, leaf2, priv2, rc, nil, nil, now); err != nil {
 		t.Fatalf("expected first valid init accepted, got %v", err)
 	}
-	if _, _, err := processHandshakeInit(validPend.hsID, validPayload, 2, caPool, leaf2, priv2, rc, nil, now); !errors.Is(err, errInitReplayed) {
+	if _, _, err := processHandshakeInit(validPend.hsID, validPayload, 2, caPool, leaf2, priv2, rc, nil, nil, now); !errors.Is(err, errInitReplayed) {
 		t.Fatalf("expected errInitReplayed on duplicate init, got %v", err)
 	}
 }
@@ -550,5 +552,114 @@ func TestDroppedRespNoZombieDeadlock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for data frame after dropped Resp")
+	}
+}
+
+func makeFakeChunk(hsID uint64, idx, cnt uint16, payload []byte) []byte {
+	pkt := make([]byte, hsChunkHeaderSize+len(payload))
+	pkt[4] = hsMagic0
+	pkt[5] = hsMagic1
+	pkt[6] = hsMsgInit
+	binary.BigEndian.PutUint64(pkt[8:16], hsID)
+	binary.BigEndian.PutUint16(pkt[16:18], idx)
+	binary.BigEndian.PutUint16(pkt[18:20], cnt)
+	copy(pkt[hsChunkHeaderSize:], payload)
+	return pkt
+}
+
+func TestHandshakeReassemblerDoSResistance(t *testing.T) {
+	r := newHSReassembler()
+	now := time.Now()
+	attackerIP := netip.MustParseAddr("198.51.100.1")
+	legitAddr := netip.MustParseAddrPort("203.0.113.10:9444")
+
+	// 1. Single IP flooding 200 distinct partial chunks stays capped at hsMaxPendingPerIP (4).
+	for i := range 200 {
+		addr := netip.AddrPortFrom(attackerIP, uint16(10000+i))
+		_, _, _, ok := r.add(addr, makeFakeChunk(uint64(i+1), 0, 2, []byte("spam")), now)
+		if ok {
+			t.Fatal("partial chunk must not complete")
+		}
+	}
+	r.mu.Lock()
+	if got := r.ipCounts[attackerIP]; got > hsMaxPendingPerIP {
+		r.mu.Unlock()
+		t.Fatalf("attacker IP pending count=%d exceeds cap %d", got, hsMaxPendingPerIP)
+	}
+	r.mu.Unlock()
+
+	// Legitimate multi-chunk handshake from another IP still completes cleanly.
+	_, _, _, ok := r.add(legitAddr, makeFakeChunk(99999, 0, 2, []byte("aaa")), now)
+	if ok {
+		t.Fatal("expected incomplete on chunk 0")
+	}
+	_, _, full, ok := r.add(legitAddr, makeFakeChunk(99999, 1, 2, []byte("bbb")), now)
+	if !ok || string(full) != "aaabbb" {
+		t.Fatalf("legit handshake blocked by attacker flood: ok=%v full=%q", ok, full)
+	}
+
+	// 2. Distributed flood of 300 distinct IPs stays bounded at hsMaxPending and evicts oldest.
+	for i := range 300 {
+		ip := netip.AddrFrom4([4]byte{192, 0, byte(i >> 8), byte(i & 0xFF)})
+		addr := netip.AddrPortFrom(ip, 9444)
+		r.add(addr, makeFakeChunk(uint64(1000+i), 0, 2, []byte("x")), now.Add(time.Duration(i)*time.Microsecond))
+	}
+	r.mu.Lock()
+	if len(r.pending) > hsMaxPending {
+		r.mu.Unlock()
+		t.Fatalf("global pending count=%d exceeds hsMaxPending=%d", len(r.pending), hsMaxPending)
+	}
+	r.mu.Unlock()
+	// New handshake from legitAddr must still succeed via eviction.
+	r.add(legitAddr, makeFakeChunk(88888, 0, 2, []byte("ok")), now.Add(time.Millisecond))
+	_, _, full, ok = r.add(legitAddr, makeFakeChunk(88888, 1, 2, []byte("!")), now.Add(time.Millisecond))
+	if !ok || string(full) != "ok!" {
+		t.Fatalf("legit handshake blocked by distributed flood: ok=%v full=%q", ok, full)
+	}
+}
+
+func TestRevokedCertificateRejected(t *testing.T) {
+	caCert, caKey, err := pki.GenerateCA("Revoke Test", 0)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	c1, k1, _ := pki.IssueNodeCert(caCert, caKey, 1, "n1", 0)
+	c2, k2, _ := pki.IssueNodeCert(caCert, caKey, 2, "n2", 0)
+	_, leaf1, _, err := pki.LoadIdentity(caCert, c1, k1)
+	if err != nil {
+		t.Fatalf("LoadIdentity: %v", err)
+	}
+	serial1 := pki.FormatSerial(leaf1.SerialNumber)
+
+	p1, err := NewPeerPool(Config{NodeID: 1, ListenAddr: "127.0.0.1:0", CAPEM: caCert, CertPEM: c1, KeyPEM: k1, ProbeInterval: 80 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewPeerPool p1: %v", err)
+	}
+	defer p1.Close()
+	p2, err := NewPeerPool(Config{NodeID: 2, ListenAddr: "127.0.0.1:0", CAPEM: caCert, CertPEM: c2, KeyPEM: k2, ProbeInterval: 80 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewPeerPool p2: %v", err)
+	}
+	defer p2.Close()
+
+	p1.Start()
+	p2.Start()
+	p2.SyncPeers([]control.PeerInfo{{NodeID: 1, Role: control.RoleOversea, Dial: false}})
+	p1.SyncPeers([]control.PeerInfo{{NodeID: 2, Role: control.RoleOversea, Endpoint: p2.LocalAddr().String(), Dial: true}})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && (!p1.IsPeerUp(2) || !p2.IsPeerUp(1)) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !p1.IsPeerUp(2) || !p2.IsPeerUp(1) {
+		t.Fatal("expected initial session up before revocation")
+	}
+
+	// Revoking node 1 on responder p2 must immediately drop the live session.
+	if err := p2.SetRevokedSerials([]string{serial1}); err != nil {
+		t.Fatalf("SetRevokedSerials: %v", err)
+	}
+	if p2.IsPeerUp(1) || p2.ActiveRXSessionID(1) != 0 {
+		t.Fatal("expected live session for revoked peer 1 to be torn down immediately")
 	}
 }

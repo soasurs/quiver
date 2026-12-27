@@ -99,3 +99,63 @@ func TestUDPRelayForwardAndReap(t *testing.T) {
 	}
 	t.Fatal("expected idle relay session to be reaped")
 }
+
+func TestUDPRelayMaxSessionsLRUEviction(t *testing.T) {
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	relay, err := NewUDPRelay(UDPRelayConfig{
+		ListenAddr:  "127.0.0.1:0",
+		TargetAddr:  echo.LocalAddr().String(),
+		IdleTimeout: 30 * time.Second,
+		MaxSessions: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewUDPRelay: %v", err)
+	}
+	relay.Start()
+	defer relay.Close()
+
+	relayAddr := relay.LocalAddr().(*net.UDPAddr)
+	var lastClient *net.UDPConn
+	var buf [64]byte
+	for i := range 10 {
+		c, err := net.DialUDP("udp", nil, relayAddr)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		defer c.Close()
+		msg := []byte{byte('a' + i)}
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := c.Read(buf[:])
+		if err != nil || !bytes.Equal(buf[:n], msg) {
+			t.Fatalf("echo %d failed: n=%d err=%v", i, n, err)
+		}
+		lastClient = c
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = lastClient
+
+	relay.mu.Lock()
+	cnt := len(relay.sessions)
+	relay.mu.Unlock()
+	if cnt > 4 {
+		t.Fatalf("expected active sessions <= 4, got %d", cnt)
+	}
+}

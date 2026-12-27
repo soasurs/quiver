@@ -70,15 +70,17 @@ type PeerInfo struct {
 
 // RegisterResp acknowledges agent registration.
 type RegisterResp struct {
-	Accepted bool       `json:"accepted"`
-	Reason   string     `json:"reason,omitempty"`
-	Peers    []PeerInfo `json:"peers,omitempty"`
-	Epoch    uint64     `json:"epoch,omitzero"`
+	Accepted       bool       `json:"accepted"`
+	Reason         string     `json:"reason,omitempty"`
+	Peers          []PeerInfo `json:"peers,omitempty"`
+	Epoch          uint64     `json:"epoch,omitzero"`
+	RevokedSerials []string   `json:"revoked_serials,omitempty"`
 }
 
 // PeerSync replaces an agent's allowed direct neighbor set.
 type PeerSync struct {
-	Peers []PeerInfo `json:"peers"`
+	Peers          []PeerInfo `json:"peers"`
+	RevokedSerials []string   `json:"revoked_serials,omitempty"`
 }
 
 // LinkMetrics summarizes one directed neighbor edge measured over a sliding window.

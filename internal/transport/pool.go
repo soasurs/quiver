@@ -98,10 +98,11 @@ type Config struct {
 	NodeID        uint8
 	ListenAddr    string
 	FWMark        int
-	CAPEM         []byte
-	CertPEM       []byte
-	KeyPEM        []byte
-	ProbeInterval time.Duration
+	CAPEM          []byte
+	CertPEM        []byte
+	KeyPEM         []byte
+	RevokedSerials []string
+	ProbeInterval  time.Duration
 	ProbeTimeout  time.Duration
 	MissLimit     int
 	ProbeWindow   time.Duration
@@ -130,8 +131,10 @@ type PeerPool struct {
 	monoBase time.Time
 
 	reassembler *hsReassembler
+	rateLimiter *hsRateLimiter
 	replayCache *initReplayCache
 	recentResps *recentRespCache
+	revoked     atomic.Pointer[map[string]struct{}]
 	hsSem       chan struct{}
 	txBufPool   sync.Pool
 
@@ -179,6 +182,13 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		logger = slog.Default()
 	}
 
+	revokedSet, err := pki.ParseSerialSet(cfg.RevokedSerials)
+	if err != nil {
+		return nil, fmt.Errorf("transport: revoked serials: %w", err)
+	}
+	if revokedSet == nil {
+		revokedSet = make(map[string]struct{})
+	}
 	caPool, leafCert, privKey, err := pki.LoadIdentity(cfg.CAPEM, cfg.CertPEM, cfg.KeyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("transport: identity: %w", err)
@@ -206,6 +216,7 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 		cancel:          cancel,
 		monoBase:        time.Now(),
 		reassembler:     newHSReassembler(),
+		rateLimiter:     newHSRateLimiter(),
 		replayCache:     newInitReplayCache(),
 		recentResps:     newRecentRespCache(),
 		hsSem:           make(chan struct{}, hsConcurrencyLimit),
@@ -222,6 +233,7 @@ func NewPeerPool(cfg Config) (*PeerPool, error) {
 	}
 	emptyRX := make(map[uint32]*aeadSession)
 	p.rxMap.Store(&emptyRX)
+	p.revoked.Store(&revokedSet)
 	p.txBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, udpBufPoolSize)
@@ -816,8 +828,67 @@ func (p *PeerPool) recvLoop() {
 	}
 }
 
+// SetRevokedSerials replaces the active certificate serial revocation list and
+// immediately tears down any live sessions whose peer certificate is revoked.
+func (p *PeerPool) SetRevokedSerials(serials []string) error {
+	set, err := pki.ParseSerialSet(serials)
+	if err != nil {
+		return err
+	}
+	if set == nil {
+		set = make(map[string]struct{})
+	}
+	p.revoked.Store(&set)
+	if len(set) == 0 {
+		return nil
+	}
+
+	var switches []underlaySwitchEvent
+	rxDirty := false
+	p.mu.Lock()
+	for k, sess := range p.sessionsByLink {
+		if _, hit := set[sess.peerSerial]; hit {
+			sess.closed.Store(true)
+			delete(p.sessionsByRX, sess.rxSID)
+			delete(p.sessionsByLink, k)
+			if tr := p.trackersByLink[k]; tr != nil {
+				tr.setConnected(false)
+			}
+			if ev, switched := p.recomputeActivePeerLocked(k.peerID); switched {
+				switches = append(switches, ev)
+			}
+			rxDirty = true
+		}
+	}
+	for k, prev := range p.prevByLink {
+		if _, hit := set[prev.peerSerial]; hit {
+			prev.closed.Store(true)
+			delete(p.sessionsByRX, prev.rxSID)
+			delete(p.prevByLink, k)
+			rxDirty = true
+		}
+	}
+	for k, pend := range p.pendingInByLink {
+		if _, hit := set[pend.peerSerial]; hit {
+			pend.closed.Store(true)
+			delete(p.sessionsByRX, pend.rxSID)
+			delete(p.pendingInByLink, k)
+			rxDirty = true
+		}
+	}
+	if rxDirty {
+		p.publishRXMapLocked()
+	}
+	p.mu.Unlock()
+
+	for _, ev := range switches {
+		p.logUnderlaySwitch(ev)
+	}
+	return nil
+}
+
 func (p *PeerPool) handleHandshakeChunk(remoteAddr netip.AddrPort, pkt []byte) {
-	msgType, hsID, full, ok := p.reassembler.add(remoteAddr.String(), pkt, time.Now())
+	msgType, hsID, full, ok := p.reassembler.add(remoteAddr, pkt, time.Now())
 	if !ok {
 		return
 	}
@@ -849,6 +920,10 @@ func (p *PeerPool) processInboundInit(remoteAddr netip.AddrPort, hsID uint64, pa
 		return ok
 	}
 	now := time.Now()
+	if !p.rateLimiter.allow(remoteAddr.Addr().Unmap(), now) {
+		p.logger.Debug("rate-limiting handshake init", "from", remoteAddr.String())
+		return
+	}
 	sess, respChunks, err := processHandshakeInit(
 		hsID,
 		payload,
@@ -857,6 +932,7 @@ func (p *PeerPool) processInboundInit(remoteAddr netip.AddrPort, hsID uint64, pa
 		p.leafCert,
 		p.privKey,
 		p.replayCache,
+		*p.revoked.Load(),
 		allowPeer,
 		now,
 	)
@@ -894,7 +970,7 @@ func (p *PeerPool) processInboundResp(remoteAddr netip.AddrPort, hsID uint64, pa
 	if pending == nil {
 		return
 	}
-	sess, err := processHandshakeResp(pending, payload, p.cfg.NodeID, p.caPool, time.Now())
+	sess, err := processHandshakeResp(pending, payload, p.cfg.NodeID, p.caPool, *p.revoked.Load(), time.Now())
 	if err != nil {
 		p.logger.Debug("rejected inbound handshake resp", "from", remoteAddr.String(), "peer", pending.targetPeerID, "err", err)
 		return
@@ -1202,6 +1278,7 @@ func (p *PeerPool) maintenanceLoop() {
 			return
 		case now := <-ticker.C:
 			p.reassembler.prune(now)
+			p.rateLimiter.prune(now)
 			p.replayCache.prune(now)
 			p.recentResps.prune(now)
 

@@ -256,6 +256,51 @@ func IsControllerCert(cert *x509.Certificate) bool {
 	return false
 }
 
+// FormatSerial formats a certificate serial number as canonical lowercase hex.
+func FormatSerial(s *big.Int) string {
+	if s == nil {
+		return ""
+	}
+	return s.Text(16)
+}
+
+// ParseSerialSet normalizes a list of hex certificate serial numbers (accepting
+// optional 0x prefixes, colons, dashes, and mixed case) into a lookup set.
+func ParseSerialSet(serials []string) (map[string]struct{}, error) {
+	if len(serials) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]struct{}, len(serials))
+	for _, raw := range serials {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		s = strings.TrimPrefix(s, "0x")
+		s = strings.TrimPrefix(s, "0X")
+		s = strings.ReplaceAll(s, ":", "")
+		s = strings.ReplaceAll(s, "-", "")
+		if s == "" {
+			return nil, fmt.Errorf("pki: invalid certificate serial %q", raw)
+		}
+		bi, ok := new(big.Int).SetString(s, 16)
+		if !ok || bi.Sign() < 0 {
+			return nil, fmt.Errorf("pki: invalid certificate serial %q", raw)
+		}
+		out[FormatSerial(bi)] = struct{}{}
+	}
+	return out, nil
+}
+
+// IsSerialRevoked reports whether cert's serial number appears in revoked.
+func IsSerialRevoked(cert *x509.Certificate, revoked map[string]struct{}) bool {
+	if cert == nil || len(revoked) == 0 {
+		return false
+	}
+	_, hit := revoked[FormatSerial(cert.SerialNumber)]
+	return hit
+}
+
 func buildCertPool(caPEM []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
@@ -345,6 +390,7 @@ func LoadServerTLSConfig(caPEM, certPEM, keyPEM []byte, alpn string) (*tls.Confi
 }
 
 // LoadClientTLSConfig creates a TLS 1.3 mTLS client config using hybrid PQ key exchange (SecP384r1MLKEM1024).
+// When alpn is ControlALPN, it additionally pins the server leaf certificate to the controller SPIFFE URI SAN.
 func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string) (*tls.Config, error) {
 	pool, err := buildCertPool(caPEM)
 	if err != nil {
@@ -354,14 +400,23 @@ func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string)
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
+	cfg := &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
 		Certificates:     []tls.Certificate{cert},
 		RootCAs:          pool,
 		ServerName:       serverName,
 		NextProtos:       []string{alpn},
-	}, nil
+	}
+	if alpn == ControlALPN {
+		cfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
+			if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 || !IsControllerCert(verifiedChains[0][0]) {
+				return errors.New("pki: peer certificate is not a controller certificate")
+			}
+			return nil
+		}
+	}
+	return cfg, nil
 }
 
 // SavePEM writes certPEM (0644) and keyPEM (0600), creating parent directories as needed.

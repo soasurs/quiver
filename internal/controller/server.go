@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -12,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,16 +31,18 @@ import (
 
 // Config defines the controller configuration file schema.
 type Config struct {
-	ListenAddr   string         `json:"listen_addr"`
-	HTTPAddr     string         `json:"http_addr"`
-	CAPath       string         `json:"ca_path"`
-	CertPath     string         `json:"cert_path"`
-	KeyPath      string         `json:"key_path"`
-	WarmupSec    int            `json:"warmup_sec,omitzero"`
-	Policy       PolicyConfig   `json:"policy"`
-	Nodes        []pce.NodeSpec   `json:"nodes"`
-	AllowedLinks []pce.LinkSpec   `json:"allowed_links"`
-	PathPolicies []pce.PathPolicy `json:"path_policies,omitempty"`
+	ListenAddr     string           `json:"listen_addr"`
+	HTTPAddr       string           `json:"http_addr"`
+	HTTPAuthToken  string           `json:"http_auth_token,omitempty"`
+	CAPath         string           `json:"ca_path"`
+	CertPath       string           `json:"cert_path"`
+	KeyPath        string           `json:"key_path"`
+	RevokedSerials []string         `json:"revoked_serials,omitempty"`
+	WarmupSec      int              `json:"warmup_sec,omitzero"`
+	Policy         PolicyConfig     `json:"policy"`
+	Nodes          []pce.NodeSpec   `json:"nodes"`
+	AllowedLinks   []pce.LinkSpec   `json:"allowed_links"`
+	PathPolicies   []pce.PathPolicy `json:"path_policies,omitempty"`
 }
 
 // PolicyConfig is the JSON-friendly representation of pce.Policy.
@@ -84,17 +88,19 @@ func (pc PolicyConfig) toPCE() pce.Policy {
 
 // ServerOptions supplies in-memory TLS materials and runtime settings.
 type ServerOptions struct {
-	ListenAddr   string
-	HTTPAddr     string
-	CAPEM        []byte
-	CertPEM      []byte
-	KeyPEM       []byte
-	Warmup       time.Duration
-	Policy       pce.Policy
-	Nodes        []pce.NodeSpec
-	AllowedLinks []pce.LinkSpec
-	PathPolicies []pce.PathPolicy
-	Logger       *slog.Logger
+	ListenAddr     string
+	HTTPAddr       string
+	HTTPAuthToken  string
+	CAPEM          []byte
+	CertPEM        []byte
+	KeyPEM         []byte
+	RevokedSerials []string
+	Warmup         time.Duration
+	Policy         pce.Policy
+	Nodes          []pce.NodeSpec
+	AllowedLinks   []pce.LinkSpec
+	PathPolicies   []pce.PathPolicy
+	Logger         *slog.Logger
 }
 
 type agentSession struct {
@@ -202,10 +208,12 @@ type Server struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	startedAt  time.Time
-	epoch      atomic.Uint64
-	recompute  chan struct{}
-	peerSyncCh chan struct{}
+	startedAt   time.Time
+	epoch       atomic.Uint64
+	recompute   chan struct{}
+	peerSyncCh  chan struct{}
+	revoked     map[string]struct{}
+	revokedList []string
 
 	mu        sync.RWMutex
 	sessions  map[uint8]*agentSession
@@ -221,6 +229,15 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+
+	revokedSet, err := pki.ParseSerialSet(opts.RevokedSerials)
+	if err != nil {
+		return nil, fmt.Errorf("controller: revoked serials: %w", err)
+	}
+	var revokedList []string
+	if len(revokedSet) > 0 {
+		revokedList = slices.Sorted(maps.Keys(revokedSet))
 	}
 
 	serverTLS, err := pki.LoadServerTLSConfig(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN)
@@ -273,28 +290,46 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		transport: tr,
 		ctx:       ctx,
 		cancel:    cancel,
-		startedAt:  time.Now(),
-		recompute:  make(chan struct{}, 1),
-		peerSyncCh: make(chan struct{}, 1),
-		sessions:   make(map[uint8]*agentSession),
-		lastFIB:    make(map[uint8][]byte),
-		lastPeers:  make(map[uint8][]byte),
+		startedAt:   time.Now(),
+		recompute:   make(chan struct{}, 1),
+		peerSyncCh:  make(chan struct{}, 1),
+		revoked:     revokedSet,
+		revokedList: revokedList,
+		sessions:    make(map[uint8]*agentSession),
+		lastFIB:     make(map[uint8][]byte),
+		lastPeers:   make(map[uint8][]byte),
 	}
 	s.epoch.Store(uint64(time.Now().UnixMilli()))
 
 	if opts.HTTPAddr != "" {
-		httpLn, err := net.Listen("tcp", opts.HTTPAddr)
-		if err != nil {
+		var httpLn net.Listener
+		var lnErr error
+		if sockPath, isUnix := strings.CutPrefix(opts.HTTPAddr, "unix://"); isUnix {
+			_ = os.Remove(sockPath)
+			httpLn, lnErr = net.Listen("unix", sockPath)
+			if lnErr == nil {
+				if chmodErr := os.Chmod(sockPath, 0o600); chmodErr != nil {
+					_ = httpLn.Close()
+					lnErr = chmodErr
+				}
+			}
+		} else {
+			httpLn, lnErr = net.Listen("tcp", opts.HTTPAddr)
+		}
+		if lnErr != nil {
 			_ = ln.Close()
 			_ = tr.Close()
 			_ = udpConn.Close()
 			cancel()
-			return nil, fmt.Errorf("controller: HTTP listen %s: %w", opts.HTTPAddr, err)
+			return nil, fmt.Errorf("controller: HTTP listen %s: %w", opts.HTTPAddr, lnErr)
 		}
 		s.httpLn = httpLn
 		s.httpSrv = &http.Server{
 			Handler:           s.buildHTTPMux(),
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
 		}
 	}
 	return s, nil
@@ -405,7 +440,13 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		_ = conn.CloseWithError(1, "missing client certificate")
 		return
 	}
-	certNodeID, err := pki.ExtractNodeID(state.TLS.PeerCertificates[0])
+	peerCert := state.TLS.PeerCertificates[0]
+	if pki.IsSerialRevoked(peerCert, s.revoked) {
+		s.logger.Warn("rejected revoked client certificate", "serial", pki.FormatSerial(peerCert.SerialNumber))
+		_ = conn.CloseWithError(1, "certificate revoked")
+		return
+	}
+	certNodeID, err := pki.ExtractNodeID(peerCert)
 	if err != nil {
 		_ = conn.CloseWithError(1, "invalid client certificate SAN")
 		return
@@ -438,7 +479,15 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		return
 	}
 
-	s.engine.UpdateNodeRuntime(reg.NodeID, reg.Name, reg.Role, reg.Endpoint, reg.Prefixes)
+	if !s.engine.UpdateNodeRuntime(reg.NodeID, reg.Name, reg.Role, reg.Endpoint, reg.Prefixes) {
+		s.logger.Warn("rejected unconfigured node registration", "node_id", reg.NodeID, "name", reg.Name)
+		_ = control.WriteMessage(stream, control.MsgRegisterResp, control.RegisterResp{
+			Accepted: false,
+			Reason:   "node not configured on controller",
+		})
+		_ = conn.CloseWithError(1, "node not allowed")
+		return
+	}
 	sess := newAgentSession(s.ctx, reg.NodeID, stream, conn)
 
 	// Send MsgRegisterResp BEFORE publishing sess into s.sessions so no concurrent
@@ -446,9 +495,10 @@ func (s *Server) handleConn(conn *quic.Conn) {
 	peers := s.engine.PeersFor(reg.NodeID)
 	encPeers, _ := json.Marshal(peers)
 	if err := sess.sendDirect(control.MsgRegisterResp, control.RegisterResp{
-		Accepted: true,
-		Peers:    peers,
-		Epoch:    s.epoch.Load(),
+		Accepted:       true,
+		Peers:          peers,
+		Epoch:          s.epoch.Load(),
+		RevokedSerials: s.revokedList,
 	}); err != nil {
 		sess.cancel()
 		_ = conn.CloseWithError(0, "register resp failed")
@@ -506,6 +556,10 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		case control.MsgNodeDrain:
 			nd, err := control.DecodePayload[control.NodeDrain](env)
 			if err == nil {
+				if nd.NodeID != reg.NodeID {
+					s.logger.Warn("rejected unauthorized node_drain", "from_node", reg.NodeID, "target_node", nd.NodeID)
+					continue
+				}
 				s.SetDrain(nd.NodeID, nd.Drain, nd.Reason)
 			}
 		}
@@ -566,7 +620,10 @@ func (s *Server) syncChangedPeers() {
 	s.mu.Unlock()
 
 	for _, c := range toSend {
-		c.sess.enqueuePeers(control.PeerSync{Peers: c.peers})
+		c.sess.enqueuePeers(control.PeerSync{
+			Peers:          c.peers,
+			RevokedSerials: s.revokedList,
+		})
 	}
 }
 
@@ -692,10 +749,36 @@ func (s *Server) runRecompute() {
 	s.syncChangedPeers()
 }
 
+func (s *Server) checkHTTPAuth(r *http.Request) bool {
+	if s.opts.HTTPAuthToken == "" {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	tok, ok := strings.CutPrefix(auth, "Bearer ")
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.opts.HTTPAuthToken)) == 1
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkHTTPAuth(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) buildHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkHTTPAuth(r) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
 		s.mu.RLock()
 		connected := len(s.sessions)
 		s.mu.RUnlock()
@@ -706,7 +789,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 		})
 	})
 
-	mux.HandleFunc("GET /api/topology", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/topology", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.RLock()
 		onlineIDs := slices.Sorted(maps.Keys(s.sessions))
 		ackMap := make(map[uint8]uint64, len(s.sessions))
@@ -744,9 +827,9 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"path_policies":   s.engine.SnapshotPathPolicies(),
 			"paths":           paths,
 		})
-	})
+	}))
 
-	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/events", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
 		type jsonEvent struct {
 			Timestamp time.Time `json:"timestamp"`
 			SrcNode   uint8     `json:"src_node"`
@@ -770,9 +853,9 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"events": events,
 		})
-	})
+	}))
 
-	mux.HandleFunc("POST /api/nodes/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/nodes/{id}/drain", s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		idVal, err := strconv.ParseUint(r.PathValue("id"), 10, 8)
 		if err != nil || idVal == 0 || idVal == 255 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid node id"})
@@ -782,6 +865,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			Drain  bool   `json:"drain"`
 			Reason string `json:"reason,omitempty"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 		if err := json.UnmarshalRead(r.Body, &req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -795,7 +879,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"node_id": idVal,
 			"drain":   req.Drain,
 		})
-	})
+	}))
 
 	return mux
 }
@@ -863,17 +947,19 @@ func (c Config) ToServerOptions(caPEM, certPEM, keyPEM []byte, logger *slog.Logg
 		warmup = time.Duration(c.WarmupSec) * time.Second
 	}
 	return ServerOptions{
-		ListenAddr:   c.ListenAddr,
-		HTTPAddr:     c.HTTPAddr,
-		CAPEM:        caPEM,
-		CertPEM:      certPEM,
-		KeyPEM:       keyPEM,
-		Warmup:       warmup,
-		Policy:       c.Policy.toPCE(),
-		Nodes:        c.Nodes,
-		AllowedLinks: c.AllowedLinks,
-		PathPolicies: c.PathPolicies,
-		Logger:       logger,
+		ListenAddr:     c.ListenAddr,
+		HTTPAddr:       c.HTTPAddr,
+		HTTPAuthToken:  c.HTTPAuthToken,
+		CAPEM:          caPEM,
+		CertPEM:        certPEM,
+		KeyPEM:         keyPEM,
+		RevokedSerials: c.RevokedSerials,
+		Warmup:         warmup,
+		Policy:         c.Policy.toPCE(),
+		Nodes:          c.Nodes,
+		AllowedLinks:   c.AllowedLinks,
+		PathPolicies:   c.PathPolicies,
+		Logger:         logger,
 	}
 }
 
