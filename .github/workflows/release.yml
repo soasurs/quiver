@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race -count=1 ./...
+
+  release:
+    name: Build & Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          for arch in amd64 arm64; do
+            dir="dist/quiver-${TAG}-linux-${arch}"
+            mkdir -p "${dir}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "${dir}/" ./cmd/...
+            cp LICENSE README.md "${dir}/"
+            tar -C dist -czf "dist/quiver-${TAG}-linux-${arch}.tar.gz" "quiver-${TAG}-linux-${arch}"
+          done
+
+          (
+            cd dist
+            sha256sum "quiver-${TAG}-linux-amd64.tar.gz" "quiver-${TAG}-linux-arm64.tar.gz" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "${TAG}" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --generate-notes \
+            "${extra_args[@]}" \
+            "dist/quiver-${TAG}-linux-amd64.tar.gz" \
+            "dist/quiver-${TAG}-linux-arm64.tar.gz" \
+            "dist/SHA256SUMS"
