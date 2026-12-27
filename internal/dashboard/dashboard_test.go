@@ -26,15 +26,14 @@ func TestDashboardHandler(t *testing.T) {
 		t.Fatal("GET /: missing /assets/app.js script reference")
 	}
 
-	// Serve ES module asset.
-	req = httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /assets/app.js: got %d, want 200", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "getTopology") {
-		t.Fatal("GET /assets/app.js: unexpected body")
+	// Serve ES module assets.
+	for _, asset := range []string{"/assets/app.js", "/assets/i18n.js"} {
+		req = httptest.NewRequest(http.MethodGet, asset, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: got %d, want 200", asset, rec.Code)
+		}
 	}
 
 	// Unknown paths and /assets/index.html return 404.

@@ -1,3 +1,5 @@
+import { t } from "./i18n.js";
+
 export function clearEl(node) {
   while (node.firstChild) {
     node.removeChild(node.firstChild);
@@ -83,12 +85,12 @@ export function formatAgo(iso) {
   const ms = Date.now() - Date.parse(iso);
   if (Number.isNaN(ms) || ms < 0) return "";
   const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s ago`;
+  if (s < 60) return t("ago.s", { n: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
+  if (m < 60) return t("ago.m", { n: m });
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  return `${Math.floor(h / 24)}d ago`;
+  if (h < 24) return t("ago.h", { n: h });
+  return t("ago.d", { n: Math.floor(h / 24) });
 }
 
 export function nodeName(nodeMap, id) {

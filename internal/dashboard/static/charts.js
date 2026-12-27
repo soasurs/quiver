@@ -1,4 +1,5 @@
 import { el, formatClock } from "./format.js";
+import { t } from "./i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -21,7 +22,8 @@ function svgEl(tag, attrs = null, text = null) {
  * series: [{ label, color, dashed, points: [{ ts, val }] }]
  * formatY: (v) => string
  */
-export function renderLineChart(container, { series, formatY, emptyText = "Collecting samples (every 5s)…" }) {
+export function renderLineChart(container, { series, formatY, emptyText }) {
+  const fallbackEmpty = emptyText || t("chart.empty");
   const allPts = [];
   for (const s of series) {
     for (const p of s.points || []) {
@@ -31,7 +33,7 @@ export function renderLineChart(container, { series, formatY, emptyText = "Colle
     }
   }
   if (allPts.length < 2) {
-    container.appendChild(el("div", { class: "chart-empty", text: emptyText }));
+    container.appendChild(el("div", { class: "chart-empty", text: fallbackEmpty }));
     return;
   }
 

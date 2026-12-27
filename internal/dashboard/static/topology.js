@@ -1,4 +1,5 @@
 import { pairKey, evalEdgeCost, formatBps, formatMs } from "./format.js";
+import { t } from "./i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -131,7 +132,7 @@ export function renderTopology(svg, state, callbacks) {
   if (!topo || !topo.nodes || !topo.nodes.length) {
     svg.appendChild(svgEl("text", {
       x: 430, y: 220, fill: "#64748b", "text-anchor": "middle", "font-size": 13,
-    }, "No topology data yet"));
+    }, t("topo.noData")));
     return;
   }
 
@@ -153,7 +154,7 @@ export function renderTopology(svg, state, callbacks) {
   for (const role of nonEmptyCols) {
     labelsLayer.appendChild(svgEl("text", {
       x: colX[role], y: 24, class: "topo-col-label",
-    }, role));
+    }, t(`role.${role}`)));
   }
   svg.appendChild(labelsLayer);
 
@@ -339,18 +340,18 @@ export function renderTopology(svg, state, callbacks) {
     let tagBg = null;
     let tagFg = null;
     if (suspect) {
-      tag = "SUSPECT"; tagBg = "var(--bad)"; tagFg = "#fff";
+      tag = t("badge.suspect"); tagBg = "var(--bad)"; tagFg = "#fff";
     } else if (n.drain) {
-      tag = autoDrained ? "AUTO-DRN" : "DRAIN"; tagBg = "var(--warn)"; tagFg = "#090d14";
+      tag = autoDrained ? t("badge.autoDrain") : t("badge.drain"); tagBg = "var(--warn)"; tagFg = "#090d14";
     } else if (!online) {
-      tag = "OFFLINE"; tagBg = "var(--bad)"; tagFg = "#fff";
+      tag = t("badge.offline"); tagBg = "var(--bad)"; tagFg = "#fff";
     } else if (n.standby) {
-      tag = "STANDBY"; tagBg = "var(--surface-2)"; tagFg = "var(--text-muted)";
+      tag = t("badge.standby"); tagBg = "var(--surface-2)"; tagFg = "var(--text-muted)";
     } else if (isLagging) {
-      tag = "FIB LAG"; tagBg = "var(--warn)"; tagFg = "#090d14";
+      tag = t("badge.fibLag"); tagBg = "var(--warn)"; tagFg = "#090d14";
     }
     if (tag) {
-      const tw = tag.length * 5.8 + 10;
+      const tw = Math.max(46, [...tag].reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 10 : 5.8), 0) + 12);
       const tx = p.x + W / 2 - tw - 6;
       const ty = p.y - H / 2 - 8;
       g.appendChild(svgEl("rect", {

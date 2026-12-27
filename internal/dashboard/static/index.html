@@ -16,15 +16,15 @@
           <circle cx="14" cy="18" r="2.4" fill="currentColor"/>
         </svg>
         <div class="brand-text">
-          <div class="brand-title">Quiver <span class="brand-sub">SDN Control Plane</span></div>
-          <div class="brand-meta" id="ctrl-meta">connecting…</div>
+          <div class="brand-title">Quiver <span class="brand-sub" data-i18n="brand.sub">SDN Control Plane</span></div>
+          <div class="brand-meta" id="ctrl-meta" data-i18n="brand.connecting">connecting…</div>
         </div>
       </div>
 
       <div class="topbar-actions">
         <div class="live-badge" id="live-badge" title="Polling status">
           <span class="live-dot"></span>
-          <span id="live-label">Idle</span>
+          <span id="live-label" data-i18n="live.idle">Idle</span>
         </div>
 
         <label class="ctrl-group" title="Auto-refresh interval">
@@ -33,36 +33,37 @@
             <option value="2000">2s</option>
             <option value="5000" selected>5s</option>
             <option value="10000">10s</option>
-            <option value="0">Paused</option>
+            <option value="0" data-i18n="live.paused">Paused</option>
           </select>
         </label>
 
-        <button type="button" id="btn-refresh" class="btn btn-sm" title="Refresh now">Refresh</button>
-        <button type="button" id="btn-theme" class="btn btn-sm" title="Toggle theme">Light</button>
-        <button type="button" id="btn-logout" class="btn btn-sm btn-ghost hidden" title="Clear session token">Sign Out</button>
+        <button type="button" id="btn-refresh" class="btn btn-sm" data-i18n="btn.refresh" data-i18n-title="btn.refreshTitle" title="Refresh now">Refresh</button>
+        <button type="button" id="btn-lang" class="btn btn-sm" data-i18n-title="btn.langTitle" title="Switch language">中文</button>
+        <button type="button" id="btn-theme" class="btn btn-sm" data-i18n-title="btn.themeTitle" title="Toggle theme">Light</button>
+        <button type="button" id="btn-logout" class="btn btn-sm btn-ghost hidden" data-i18n="btn.signOut" data-i18n-title="btn.signOutTitle" title="Clear session token">Sign Out</button>
       </div>
     </header>
 
     <section class="kpi-strip" aria-label="Cluster health summary">
       <div class="kpi-card">
-        <div class="kpi-label">Nodes Online</div>
+        <div class="kpi-label" data-i18n="kpi.nodes">Nodes Online</div>
         <div class="kpi-value" id="kpi-nodes">—</div>
         <div class="kpi-sub" id="kpi-nodes-sub">—</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Active Links</div>
+        <div class="kpi-label" data-i18n="kpi.links">Active Links</div>
         <div class="kpi-value" id="kpi-links">—</div>
         <div class="kpi-sub" id="kpi-links-sub">—</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">FIB Convergence</div>
-        <div class="kpi-value mono" id="kpi-epoch">—</div>
-        <div class="kpi-sub" id="kpi-epoch-sub">—</div>
+        <div class="kpi-label" data-i18n="kpi.fib">FIB Convergence</div>
+        <div class="kpi-value" id="kpi-epoch">—</div>
+        <div class="kpi-sub mono" id="kpi-epoch-sub">—</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Cluster Throughput</div>
+        <div class="kpi-label" data-i18n="kpi.bw">Cluster Throughput</div>
         <div class="kpi-value" id="kpi-bw">—</div>
-        <div class="kpi-sub" id="kpi-bw-sub">Tx + Rx aggregate</div>
+        <div class="kpi-sub" id="kpi-bw-sub" data-i18n="kpi.bwInit">Tx + Rx aggregate</div>
       </div>
     </section>
 
@@ -71,31 +72,31 @@
     <main class="workspace">
       <section class="panel topology-panel">
         <div class="panel-head">
-          <h2>Topology &amp; SR-TE Paths</h2>
+          <h2 data-i18n="topo.title">Topology &amp; SR-TE Paths</h2>
           <div class="panel-tools">
             <select id="path-select" class="select-sm" aria-label="Highlight edge-to-edge path">
               <option value="">Highlight path…</option>
             </select>
-            <button type="button" id="btn-reset-view" class="btn btn-sm btn-ghost">Reset</button>
+            <button type="button" id="btn-reset-view" class="btn btn-sm btn-ghost" data-i18n="btn.reset">Reset</button>
           </div>
         </div>
         <div class="topology-wrap">
           <svg id="topology-svg" viewBox="0 0 860 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Interactive network topology"></svg>
         </div>
         <div class="topology-legend">
-          <span><i class="leg-line leg-primary"></i> Primary path</span>
-          <span><i class="leg-line leg-backup"></i> Backup (FRR)</span>
-          <span><i class="leg-line leg-ok"></i> Healthy</span>
-          <span><i class="leg-line leg-warn"></i> Degraded</span>
-          <span><i class="leg-line leg-down"></i> Down</span>
-          <span><i class="leg-line leg-standby"></i> Standby relay</span>
+          <span><i class="leg-line leg-primary"></i> <span data-i18n="topo.legPrimary">Primary path</span></span>
+          <span><i class="leg-line leg-backup"></i> <span data-i18n="topo.legBackup">Backup (FRR)</span></span>
+          <span><i class="leg-line leg-ok"></i> <span data-i18n="topo.legOk">Healthy</span></span>
+          <span><i class="leg-line leg-warn"></i> <span data-i18n="topo.legWarn">Degraded</span></span>
+          <span><i class="leg-line leg-down"></i> <span data-i18n="topo.legDown">Down</span></span>
+          <span><i class="leg-line leg-standby"></i> <span data-i18n="topo.legStandby">Standby relay</span></span>
         </div>
       </section>
 
       <aside class="panel inspector-panel" id="inspector-panel">
         <div class="panel-head">
-          <h2 id="inspector-title">Cluster Overview</h2>
-          <button type="button" id="btn-clear-selection" class="btn btn-sm btn-ghost hidden">Overview</button>
+          <h2 id="inspector-title" data-i18n="insp.overview">Cluster Overview</h2>
+          <button type="button" id="btn-clear-selection" class="btn btn-sm btn-ghost hidden" data-i18n="btn.overview">Overview</button>
         </div>
         <div class="inspector-body" id="inspector-body"></div>
       </aside>
@@ -104,18 +105,18 @@
     <section class="panel bottom-panel">
       <div class="tabs-bar">
         <div class="tabs" role="tablist">
-          <button type="button" class="tab active" role="tab" data-tab="paths">Paths &amp; Policies</button>
-          <button type="button" class="tab" role="tab" data-tab="links">Underlay Links</button>
-          <button type="button" class="tab" role="tab" data-tab="nodes">Nodes</button>
-          <button type="button" class="tab" role="tab" data-tab="events">Events</button>
+          <button type="button" class="tab active" role="tab" data-tab="paths" data-i18n="tab.paths">Paths &amp; Policies</button>
+          <button type="button" class="tab" role="tab" data-tab="links" data-i18n="tab.links">Underlay Links</button>
+          <button type="button" class="tab" role="tab" data-tab="nodes" data-i18n="tab.nodes">Nodes</button>
+          <button type="button" class="tab" role="tab" data-tab="events" data-i18n="tab.events">Events</button>
         </div>
         <div class="tabs-tools">
-          <input type="search" id="table-filter" class="input-sm" placeholder="Filter…">
+          <input type="search" id="table-filter" class="input-sm" data-i18n-placeholder="filter.placeholder" placeholder="Filter…">
           <select id="event-filter" class="select-sm hidden" aria-label="Filter event category">
-            <option value="all">All events</option>
-            <option value="fail">Failures / Suspect</option>
-            <option value="drain">Drain / Undrain</option>
-            <option value="recover">Recovery / Family</option>
+            <option value="all" data-i18n="evFilter.all">All events</option>
+            <option value="fail" data-i18n="evFilter.fail">Failures / Suspect</option>
+            <option value="drain" data-i18n="evFilter.drain">Drain / Undrain</option>
+            <option value="recover" data-i18n="evFilter.recover">Recovery / Family</option>
           </select>
         </div>
       </div>
@@ -126,15 +127,15 @@
   <!-- Auth overlay (shown on 401; token stored only in sessionStorage) -->
   <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <form class="modal-card" id="auth-form">
-      <h3 id="auth-title">Controller Authentication</h3>
-      <p class="modal-desc">Enter the <code>http_auth_token</code> configured on <code>quiver-ctrl</code>. The token is kept only in this tab's <code>sessionStorage</code>.</p>
+      <h3 id="auth-title" data-i18n="auth.title">Controller Authentication</h3>
+      <p class="modal-desc" data-i18n="auth.desc">Enter the http_auth_token configured on quiver-ctrl. The token is kept only in this tab's sessionStorage.</p>
       <label class="field">
-        <span>Bearer Token</span>
-        <input type="password" id="auth-token-input" class="input-full" autocomplete="off" required placeholder="Paste http_auth_token">
+        <span data-i18n="auth.tokenLabel">Bearer Token</span>
+        <input type="password" id="auth-token-input" class="input-full" autocomplete="off" required data-i18n-placeholder="auth.placeholder" placeholder="Paste http_auth_token">
       </label>
       <div id="auth-error" class="form-error hidden"></div>
       <div class="modal-actions">
-        <button type="submit" class="btn btn-primary">Connect</button>
+        <button type="submit" class="btn btn-primary" data-i18n="btn.connect">Connect</button>
       </div>
     </form>
   </div>
@@ -145,12 +146,12 @@
       <h3 id="drain-title">Confirm Node Action</h3>
       <p class="modal-desc" id="drain-desc"></p>
       <label class="field">
-        <span>Reason (optional)</span>
-        <input type="text" id="drain-reason-input" class="input-full" maxlength="160" placeholder="e.g. maintenance">
+        <span data-i18n="drain.reasonLabel">Reason (optional)</span>
+        <input type="text" id="drain-reason-input" class="input-full" maxlength="160" data-i18n-placeholder="drain.reasonPlaceholder" placeholder="e.g. maintenance">
       </label>
       <div id="drain-error" class="form-error hidden"></div>
       <div class="modal-actions">
-        <button type="button" id="drain-cancel" class="btn">Cancel</button>
+        <button type="button" id="drain-cancel" class="btn" data-i18n="btn.cancel">Cancel</button>
         <button type="submit" id="drain-submit" class="btn btn-warn">Confirm</button>
       </div>
     </form>

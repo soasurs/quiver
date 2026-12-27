@@ -6,6 +6,7 @@ import {
 } from "./format.js";
 import { renderTopology } from "./topology.js";
 import { renderLineChart } from "./charts.js";
+import { initLang, getLang, toggleLang, t, applyStaticI18n } from "./i18n.js";
 
 const state = {
   topology: null,
@@ -39,6 +40,7 @@ const dom = {
   liveLabel: document.getElementById("live-label"),
   pollSelect: document.getElementById("poll-interval"),
   btnRefresh: document.getElementById("btn-refresh"),
+  btnLang: document.getElementById("btn-lang"),
   btnTheme: document.getElementById("btn-theme"),
   btnLogout: document.getElementById("btn-logout"),
   errorBanner: document.getElementById("error-banner"),
@@ -97,7 +99,11 @@ function showError(msg) {
 
 function syncThemeButton() {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
-  dom.btnTheme.textContent = cur === "dark" ? "Light" : "Dark";
+  dom.btnTheme.textContent = cur === "dark" ? t("btn.themeLight") : t("btn.themeDark");
+}
+
+function syncLangButton() {
+  dom.btnLang.textContent = getLang() === "zh-CN" ? "EN" : "中文";
 }
 
 function initTheme() {
@@ -144,17 +150,17 @@ async function fetchAll() {
     dom.authModal.classList.add("hidden");
     dom.btnLogout.classList.toggle("hidden", !getToken());
     showError("");
-    setLiveStatus("ok", `Live · ${formatClock(Date.now() / 1000)}`);
+    setLiveStatus("ok", t("live.ok", { time: formatClock(Date.now() / 1000) }));
     renderAll();
   } catch (err) {
     if (err instanceof AuthRequiredError) {
-      setLiveStatus("err", "Auth required");
+      setLiveStatus("err", t("live.auth"));
       dom.authModal.classList.remove("hidden");
       dom.authInput.focus();
       return;
     }
-    setLiveStatus("err", "Error");
-    showError(`Refresh failed: ${err.message}`);
+    setLiveStatus("err", t("live.err"));
+    showError(t("err.refresh", { msg: err.message }));
   } finally {
     state.inFlight = false;
   }
@@ -202,7 +208,7 @@ function renderHeaderAndKPIs() {
   const ver = topo.controller_version || "dev";
   const commit = topo.controller_commit && topo.controller_commit !== "none" ? ` (${topo.controller_commit})` : "";
   const up = formatUptime(topo.controller_started_at);
-  dom.ctrlMeta.textContent = `ctrl ${ver}${commit} · uptime ${up}`;
+  dom.ctrlMeta.textContent = t("brand.meta", { ver, commit, uptime: up });
 
   const nodes = topo.nodes || [];
   const onlineCount = state.onlineSet.size;
@@ -210,11 +216,11 @@ function renderHeaderAndKPIs() {
   const suspectCount = state.suspectSet.size;
   dom.kpiNodes.textContent = `${onlineCount} / ${nodes.length}`;
   const nParts = [];
-  if (drainedCount) nParts.push(`${drainedCount} drained`);
-  if (suspectCount) nParts.push(`${suspectCount} suspect`);
+  if (drainedCount) nParts.push(t("kpi.drainedCount", { n: drainedCount }));
+  if (suspectCount) nParts.push(t("kpi.suspectCount", { n: suspectCount }));
   const offlineCount = Math.max(0, nodes.length - onlineCount);
-  if (offlineCount) nParts.push(`${offlineCount} offline`);
-  dom.kpiNodesSub.textContent = nParts.length ? nParts.join(" · ") : "All nodes healthy";
+  if (offlineCount) nParts.push(t("kpi.offlineCount", { n: offlineCount }));
+  dom.kpiNodesSub.textContent = nParts.length ? nParts.join(" · ") : t("kpi.allHealthy");
 
   let totalLinks = 0, upLinks = 0, v4Up = 0, v6Up = 0, txSum = 0, rxSum = 0;
   for (const rep of topo.links || []) {
@@ -230,26 +236,25 @@ function renderHeaderAndKPIs() {
     }
   }
   dom.kpiLinks.textContent = `${upLinks} / ${totalLinks}`;
-  dom.kpiLinksSub.textContent = `v4: ${v4Up} up · v6: ${v6Up} up`;
+  dom.kpiLinksSub.textContent = t("kpi.linksSub", { v4: v4Up, v6: v6Up });
 
   const epoch = topo.epoch || 0;
-  const epochStr = String(epoch);
-  dom.kpiEpoch.textContent = epochStr.length > 6 ? `…${epochStr.slice(-6)}` : epochStr;
-  dom.kpiEpoch.title = `Epoch ${epoch}`;
   const ackMap = topo.ack_epochs || {};
   const edgeNodes = nodes.filter((n) => Array.isArray(n.prefixes) && n.prefixes.length > 0);
   const converged = edgeNodes.filter((n) => (ackMap[String(n.node_id)] || ackMap[n.node_id] || 0) >= epoch).length;
-  dom.kpiEpochSub.textContent = `${converged} / ${edgeNodes.length} edges converged`;
+  dom.kpiEpoch.textContent = `${converged} / ${edgeNodes.length}`;
+  dom.kpiEpoch.title = t("kpi.fibTip", { converged, total: edgeNodes.length, epoch });
+  dom.kpiEpochSub.textContent = t("kpi.fibEpoch", { epoch });
 
   dom.kpiBw.textContent = formatBps(txSum + rxSum);
-  dom.kpiBwSub.textContent = `Tx ${formatBps(txSum)} · Rx ${formatBps(rxSum)}`;
+  dom.kpiBwSub.textContent = t("kpi.bwSub", { tx: formatBps(txSum), rx: formatBps(rxSum) });
 }
 
 function renderPathDropdown() {
   const paths = state.topology.paths || [];
   const cur = state.selection?.type === "path" ? state.selection.key : "";
   clearEl(dom.pathSelect);
-  dom.pathSelect.appendChild(el("option", { value: "", text: "Highlight path…" }));
+  dom.pathSelect.appendChild(el("option", { value: "", text: t("topo.selectPath") }));
   for (const p of paths) {
     const key = pairKey(p.src_node, p.dst_node);
     const opt = el("option", {
@@ -276,13 +281,13 @@ function select(sel) {
 
 function openDrainModal(node, drain) {
   state.pendingDrain = { node, drain };
-  dom.drainTitle.textContent = drain ? `Drain ${node.name} (#${node.node_id})?` : `Undrain ${node.name} (#${node.node_id})?`;
-  dom.drainDesc.textContent = drain
-    ? "Traffic will immediately shift away from this node onto backup/alternate paths. Manual drain persists across restarts until undrained."
-    : "This node will become eligible for transit routing again (subject to HoldDown/DegradeConfirm).";
+  dom.drainTitle.textContent = drain
+    ? t("drain.titleOn", { name: node.name, id: node.node_id })
+    : t("drain.titleOff", { name: node.name, id: node.node_id });
+  dom.drainDesc.textContent = drain ? t("drain.descOn") : t("drain.descOff");
   dom.drainReason.value = "";
   dom.drainError.classList.add("hidden");
-  dom.drainSubmit.textContent = drain ? "Drain Node" : "Undrain Node";
+  dom.drainSubmit.textContent = drain ? t("btn.drainNode") : t("btn.undrainNode");
   dom.drainSubmit.className = drain ? "btn btn-warn" : "btn btn-ok";
   dom.drainModal.classList.remove("hidden");
   dom.drainReason.focus();
@@ -309,11 +314,11 @@ function renderInspector() {
   clearEl(dom.inspectorBody);
   const sel = state.selection;
   if (!sel) {
-    dom.inspectorTitle.textContent = "Cluster Overview";
+    dom.inspectorTitle.textContent = t("insp.overview");
     renderClusterInspector();
   } else if (sel.type === "node") {
     const n = state.nodeMap.get(sel.id);
-    dom.inspectorTitle.textContent = n ? `${n.name} (#${n.node_id})` : `Node #${sel.id}`;
+    dom.inspectorTitle.textContent = n ? `${n.name} (#${n.node_id})` : t("insp.nodeFallback", { id: sel.id });
     renderNodeInspector(n);
   } else if (sel.type === "link") {
     const [aStr, bStr] = sel.key.split("-");
@@ -323,8 +328,8 @@ function renderInspector() {
   } else if (sel.type === "path") {
     const p = (state.topology.paths || []).find((x) => pairKey(x.src_node, x.dst_node) === sel.key);
     dom.inspectorTitle.textContent = p
-      ? `Path: ${nodeName(state.nodeMap, p.src_node)} ↔ ${nodeName(state.nodeMap, p.dst_node)}`
-      : "Path Inspector";
+      ? t("insp.pathTitle", { a: nodeName(state.nodeMap, p.src_node), b: nodeName(state.nodeMap, p.dst_node) })
+      : t("insp.pathFallback");
     renderPathInspector(p);
   }
 }
@@ -335,38 +340,38 @@ function renderClusterInspector() {
   // 1h cluster throughput chart
   const chartBox = el("div", { class: "chart-box" });
   chartBox.appendChild(el("div", { class: "chart-toolbar" },
-    el("span", { class: "muted", text: "Cluster Throughput" }),
+    el("span", { class: "muted", text: t("insp.clusterBw") }),
     makeWindowSegmented(() => fetchAll()),
   ));
   const pts = state.historyTotal || [];
   renderLineChart(chartBox, {
     formatY: (v) => formatBps(v),
     series: [
-      { label: "Tx", color: "#38bdf8", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.tx_bps })) },
-      { label: "Rx", color: "#22c55e", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.rx_bps })) },
+      { label: t("th.tx"), color: "#38bdf8", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.tx_bps })) },
+      { label: t("th.rx"), color: "#22c55e", area: true, points: pts.map((p) => ({ ts: p.ts, val: p.rx_bps })) },
     ],
   });
   dom.inspectorBody.appendChild(chartBox);
 
   // PCE policy summary
   const pol = topo.policy || {};
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "PCE Cost & Hysteresis Policy" }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.pcePolicy") }));
   dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Weights (Tail/Jit/Loss/Load)" }),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.weights") }),
       el("div", { class: "kv-v", text: `${pol.tail_weight ?? 0.5} / ${pol.jitter_weight ?? 1} / ${pol.loss_weight ?? 50} / ${pol.load_weight ?? 20}` })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Max Loss Prune" }),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.maxLoss") }),
       el("div", { class: "kv-v", text: `${pol.max_loss_pct ?? 10}%` })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Hysteresis Ratio" }),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.hysteresis") }),
       el("div", { class: "kv-v", text: `${Math.round((pol.hysteresis_ratio ?? 0.3) * 100)}%` })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "HoldDown / Confirm" }),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.holdConfirm") }),
       el("div", { class: "kv-v", text: `${pol.hold_down_sec ?? 60}s / ${pol.degrade_confirm_sec ?? 30}s` })),
   ));
 
   // Path policies
   const pps = topo.path_policies || [];
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: `SR-TE Path Policies (${pps.length})` }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.srtePolicies", { n: pps.length }) }));
   if (!pps.length) {
-    dom.inspectorBody.appendChild(el("div", { class: "muted", text: "No custom via/avoid policies configured." }));
+    dom.inspectorBody.appendChild(el("div", { class: "muted", text: t("insp.noPolicies") }));
   } else {
     const box = el("div", { class: "policy-box" });
     for (const pp of pps) {
@@ -392,33 +397,33 @@ function renderNodeInspector(n) {
   const ackEp = (topo.ack_epochs || {})[String(n.node_id)] ?? (topo.ack_epochs || {})[n.node_id];
 
   const badges = el("div");
-  badges.appendChild(pill(online ? "online" : "offline", online ? "ok" : "bad"));
-  badges.appendChild(pill(n.role, n.role === "relay" ? "purple" : "accent"));
-  if (n.standby) badges.appendChild(pill("standby", "dim"));
-  if (n.no_transit) badges.appendChild(pill("no-transit", "dim"));
-  if (n.drain) badges.appendChild(pill(autoDrained ? "auto-drain" : "drain", "warn"));
-  if (suspect) badges.appendChild(pill("suspect", "bad"));
+  badges.appendChild(pill(t(online ? "pill.online" : "pill.offline"), online ? "ok" : "bad"));
+  badges.appendChild(pill(t(`role.${n.role}`), n.role === "relay" ? "purple" : "accent"));
+  if (n.standby) badges.appendChild(pill(t("pill.standby"), "dim"));
+  if (n.no_transit) badges.appendChild(pill(t("pill.noTransit"), "dim"));
+  if (n.drain) badges.appendChild(pill(t(autoDrained ? "pill.autoDrain" : "pill.drain"), "warn"));
+  if (suspect) badges.appendChild(pill(t("pill.suspect"), "bad"));
   dom.inspectorBody.appendChild(badges);
 
   dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Agent Version" }), el("div", { class: "kv-v", text: meta?.version || "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Session Uptime" }), el("div", { class: "kv-v", text: meta?.connected_at ? formatUptime(meta.connected_at) : "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "IPv4 Endpoint" }), el("div", { class: "kv-v", text: n.endpoint || "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "IPv6 Endpoint" }), el("div", { class: "kv-v", text: n.endpoint_v6 || "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "FIB Ack Epoch" }), el("div", { class: "kv-v", text: ackEp ? `…${String(ackEp).slice(-6)}` : "—" })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Max Transit / Quota" }),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.agentVer") }), el("div", { class: "kv-v", text: meta?.version || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.sessionUptime") }), el("div", { class: "kv-v", text: meta?.connected_at ? formatUptime(meta.connected_at) : "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.epV4") }), el("div", { class: "kv-v", text: n.endpoint || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.epV6") }), el("div", { class: "kv-v", text: n.endpoint_v6 || "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.ackEpoch") }), el("div", { class: "kv-v", text: ackEp ? String(ackEp) : "—" })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.capQuota") }),
       el("div", { class: "kv-v", text: `${n.max_transit_bps ? formatBps(n.max_transit_bps) : "∞"} / +${n.quota_penalty || 0}` })),
   ));
 
   if (n.prefixes?.length) {
-    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Advertised Prefixes" }));
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.prefixes") }));
     dom.inspectorBody.appendChild(el("div", { class: "mono muted", text: n.prefixes.join(", ") }));
   }
 
   // Paths involving this node (shown from this node's perspective)
   const paths = (topo.paths || []).filter((p) => p.src_node === n.node_id || p.dst_node === n.node_id);
   if (paths.length) {
-    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: `Routes (${paths.length})` }));
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.routes", { n: paths.length }) }));
     const list = el("div", { class: "hop-list" });
     for (const p of paths) {
       let peerID, fwd, bkp;
@@ -437,7 +442,7 @@ function renderNodeInspector(n) {
       });
       row.appendChild(el("div", { class: "hop-row-top" },
         el("span", { text: `→ ${nodeName(state.nodeMap, peerID)}` }),
-        el("span", { class: "mono muted", text: `cost ${p.cost.toFixed(1)}` }),
+        el("span", { class: "mono muted", text: t("insp.costVal", { cost: p.cost.toFixed(1) }) }),
       ));
       row.appendChild(el("div", { class: "hop-row-sub", text: `pri: ${formatHopChain(state.nodeMap, n.node_id, fwd)}` }));
       if (bkp.length) {
@@ -453,7 +458,7 @@ function renderNodeInspector(n) {
   actions.appendChild(el("button", {
     type: "button",
     class: n.drain ? "btn btn-ok" : "btn btn-warn",
-    text: n.drain ? "Undrain Node" : "Drain Node",
+    text: n.drain ? t("btn.undrainNode") : t("btn.drainNode"),
     onClick: () => openDrainModal(n, !n.drain),
   }));
   dom.inspectorBody.appendChild(actions);
@@ -484,12 +489,12 @@ function renderLinkInspector(a, b) {
     const card = el("div", { class: `fam-card${isAct ? " active" : ""}` });
     card.appendChild(el("div", { class: "fam-card-head" },
       el("strong", { class: "mono", text: fam.toUpperCase() }),
-      el("span", null, pill(up ? "up" : "down", up ? "ok" : "bad"), isAct ? pill("active", "accent") : null),
+      el("span", null, pill(t(up ? "pill.up" : "pill.down"), up ? "ok" : "bad"), isAct ? pill(t("pill.active"), "accent") : null),
     ));
     card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "RTT P50" }), el("span", { text: formatMs(p50) })));
     card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "RTT P95" }), el("span", { text: formatMs(p95) })));
-    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Jitter" }), el("span", { text: formatMs(jit) })));
-    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Loss" }), el("span", { text: formatPct(loss) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: t("th.jitter") }), el("span", { text: formatMs(jit) })));
+    card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: t("th.loss") }), el("span", { text: formatPct(loss) })));
     card.appendChild(el("div", { class: "fam-card-stat" }, el("span", { class: "muted", text: "Tx / Rx" }), el("span", { text: `${formatBps(tx)} / ${formatBps(rx)}` })));
     famGrid.appendChild(card);
   }
@@ -498,7 +503,7 @@ function renderLinkInspector(a, b) {
   // Trend chart
   const chartBox = el("div", { class: "chart-box" });
   const metricSeg = el("div", { class: "seg" });
-  for (const [key, label] of [["rtt", "RTT"], ["bw", "Throughput"], ["loss", "Loss/Jit"]]) {
+  for (const [key, label] of [["rtt", t("chart.rtt")], ["bw", t("chart.bw")], ["loss", t("chart.loss")]]) {
     metricSeg.appendChild(el("button", {
       type: "button",
       class: state.chartMetric === key ? "active" : "",
@@ -513,7 +518,7 @@ function renderLinkInspector(a, b) {
 
   const seriesMap = state.historyPair;
   if (!seriesMap) {
-    chartBox.appendChild(el("div", { class: "chart-empty", text: "Loading history…" }));
+    chartBox.appendChild(el("div", { class: "chart-empty", text: t("chart.loading") }));
   } else {
     const sList = [];
     const k4 = `${a}-${b}-v4`;
@@ -544,11 +549,11 @@ function renderLinkInspector(a, b) {
       renderLineChart(chartBox, { series: sList, formatY: (v) => formatBps(v) });
     } else {
       if (p4.length) {
-        sList.push({ label: "v4 Loss%", color: "#ef4444", points: p4.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
-        sList.push({ label: "v4 Jitter", color: "#f59e0b", dashed: true, points: p4.map((p) => ({ ts: p.ts, val: p.jitter_ms })) });
+        sList.push({ label: `v4 ${t("chart.lossPct")}`, color: "#ef4444", points: p4.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
+        sList.push({ label: `v4 ${t("chart.jitter")}`, color: "#f59e0b", dashed: true, points: p4.map((p) => ({ ts: p.ts, val: p.jitter_ms })) });
       }
       if (p6.length) {
-        sList.push({ label: "v6 Loss%", color: "#ec4899", points: p6.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
+        sList.push({ label: `v6 ${t("chart.lossPct")}`, color: "#ec4899", points: p6.map((p) => ({ ts: p.ts, val: p.loss_pct })) });
       }
       renderLineChart(chartBox, { series: sList, formatY: (v) => v.toFixed(2) });
     }
@@ -556,7 +561,7 @@ function renderLinkInspector(a, b) {
   dom.inspectorBody.appendChild(chartBox);
 
   // Per-direction quick stats
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Directions" }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.directions") }));
   const dirs = el("div", { class: "hop-list" });
   for (const [from, to] of [[a, b], [b, a]]) {
     for (const fam of ["v4", "v6"]) {
@@ -565,7 +570,7 @@ function renderLinkInspector(a, b) {
       dirs.appendChild(el("div", { class: "hop-row" },
         el("div", { class: "hop-row-top" },
           el("span", { text: `${nodeName(state.nodeMap, from)} → ${nodeName(state.nodeMap, to)} (${fam})` }),
-          pill(m.up ? "up" : "down", m.up ? "ok" : "bad"),
+          pill(t(m.up ? "pill.up" : "pill.down"), m.up ? "ok" : "bad"),
         ),
         el("div", { class: "hop-row-sub", text: `p50=${formatMs(m.rtt_p50_ms)} p95=${formatMs(m.rtt_p95_ms)} jit=${formatMs(m.jitter_ms)} loss=${formatPct(m.loss_pct)}` }),
       ));
@@ -580,26 +585,26 @@ function renderPathInspector(p) {
   const bd = buildPathBreakdown(p.src_node, p.primary, state.edgeMap, state.nodeMap, topo.active_families, topo.policy);
 
   dom.inspectorBody.appendChild(el("div", { class: "kv-grid" },
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Primary Cost (PCE)" }), el("div", { class: "kv-v", text: p.cost.toFixed(2) })),
-    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: "Hops" }), el("div", { class: "kv-v", text: String((p.primary || []).length) })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.primaryCost") }), el("div", { class: "kv-v", text: p.cost.toFixed(2) })),
+    el("div", { class: "kv-item" }, el("div", { class: "kv-k", text: t("insp.hops") }), el("div", { class: "kv-v", text: String((p.primary || []).length) })),
   ));
 
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Primary Path" }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.primaryPath") }));
   dom.inspectorBody.appendChild(el("div", { class: "mono", text: formatHopChain(state.nodeMap, p.src_node, p.primary) }));
 
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Backup Path (Local FRR)" }));
-  dom.inspectorBody.appendChild(el("div", { class: "mono muted", text: p.backup?.length ? formatHopChain(state.nodeMap, p.src_node, p.backup) : "None (no node-disjoint backup)" }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.backupPath") }));
+  dom.inspectorBody.appendChild(el("div", { class: "mono muted", text: p.backup?.length ? formatHopChain(state.nodeMap, p.src_node, p.backup) : t("insp.noBackup") }));
 
   const pp = (topo.path_policies || []).find((x) => pairKey(x.src_node, x.dst_node) === pairKey(p.src_node, p.dst_node));
   if (pp) {
-    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Matched Policy" }));
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.matchedPolicy") }));
     const bits = [];
     if (pp.via?.length) bits.push(`via ${pp.via.map((id) => nodeName(state.nodeMap, id)).join(" → ")}`);
     if (pp.avoid?.length) bits.push(`avoid ${pp.avoid.map((id) => nodeName(state.nodeMap, id)).join(", ")}`);
     dom.inspectorBody.appendChild(el("div", null, pill(pp.mode || "prefer", pp.mode === "strict" ? "purple" : "accent"), el("span", { class: "mono", text: bits.join(" · ") })));
   }
 
-  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: "Hop Cost Breakdown" }));
+  dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("insp.hopBreakdown") }));
   const list = el("div", { class: "hop-list" });
   for (const h of bd.hops) {
     const row = el("div", {
@@ -645,17 +650,17 @@ function renderPathsTable() {
   });
 
   if (!rows.length) {
-    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No paths match the filter." }));
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: t("empty.paths") }));
     return;
   }
 
   const table = el("table", { class: "data-table" });
   table.appendChild(el("thead", null, el("tr", null,
-    el("th", { text: "Pair" }),
-    el("th", { text: "Primary Path" }),
-    el("th", { text: "Backup Path (FRR)" }),
-    el("th", { text: "Policy" }),
-    el("th", { class: "num", text: "Cost" }),
+    el("th", { text: t("th.pair") }),
+    el("th", { text: t("th.primary") }),
+    el("th", { text: t("th.backup") }),
+    el("th", { text: t("th.policy") }),
+    el("th", { class: "num", text: t("th.cost") }),
   )));
   const tbody = el("tbody");
   for (const p of rows) {
@@ -728,7 +733,7 @@ function renderLinksTable() {
     }
   }
   if (!rows.length) {
-    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No links match the filter." }));
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: t("empty.links") }));
     return;
   }
 
@@ -744,15 +749,15 @@ function renderLinksTable() {
 
   const table = el("table", { class: "data-table" });
   table.appendChild(el("thead", null, el("tr", null,
-    sortableHeader("Directed Link", "link"),
-    sortableHeader("Fam", "family"),
-    el("th", { text: "Status" }),
-    sortableHeader("P50", "p50", "num"),
-    sortableHeader("P95", "p95", "num"),
-    sortableHeader("Jitter", "jit", "num"),
-    sortableHeader("Loss", "loss", "num"),
-    sortableHeader("Tx", "tx", "num"),
-    sortableHeader("Rx", "rx", "num"),
+    sortableHeader(t("th.dirLink"), "link"),
+    sortableHeader(t("th.fam"), "family"),
+    el("th", { text: t("th.status") }),
+    sortableHeader(t("th.p50"), "p50", "num"),
+    sortableHeader(t("th.p95"), "p95", "num"),
+    sortableHeader(t("th.jitter"), "jit", "num"),
+    sortableHeader(t("th.loss"), "loss", "num"),
+    sortableHeader(t("th.tx"), "tx", "num"),
+    sortableHeader(t("th.rx"), "rx", "num"),
   )));
   const tbody = el("tbody");
   for (const r of rows) {
@@ -763,7 +768,7 @@ function renderLinksTable() {
     });
     tr.appendChild(el("td", { class: "mono", text: r.link }));
     tr.appendChild(el("td", null, pill(r.family, r.active ? "accent" : "dim")));
-    tr.appendChild(el("td", null, pill(r.up ? "up" : "down", r.up ? "ok" : "bad")));
+    tr.appendChild(el("td", null, pill(t(r.up ? "pill.up" : "pill.down"), r.up ? "ok" : "bad")));
     tr.appendChild(el("td", { class: "num", text: formatMs(r.p50) }));
     tr.appendChild(el("td", { class: "num", text: formatMs(r.p95) }));
     tr.appendChild(el("td", { class: "num", text: formatMs(r.jit) }));
@@ -785,14 +790,14 @@ function renderNodesTable() {
   });
   const table = el("table", { class: "data-table" });
   table.appendChild(el("thead", null, el("tr", null,
-    el("th", { text: "ID" }),
-    el("th", { text: "Name" }),
-    el("th", { text: "Role" }),
-    el("th", { text: "State" }),
-    el("th", { text: "Version" }),
-    el("th", { text: "Endpoints" }),
-    el("th", { text: "Prefixes" }),
-    el("th", { text: "Action" }),
+    el("th", { text: t("th.id") }),
+    el("th", { text: t("th.name") }),
+    el("th", { text: t("th.role") }),
+    el("th", { text: t("th.state") }),
+    el("th", { text: t("th.version") }),
+    el("th", { text: t("th.endpoints") }),
+    el("th", { text: t("th.prefixes") }),
+    el("th", { text: t("th.action") }),
   )));
   const tbody = el("tbody");
   for (const n of nodes) {
@@ -808,13 +813,13 @@ function renderNodesTable() {
     });
     tr.appendChild(el("td", { class: "mono", text: String(n.node_id) }));
     tr.appendChild(el("td", { class: "mono", text: n.name }));
-    tr.appendChild(el("td", null, pill(n.role, n.role === "relay" ? "purple" : "accent")));
+    tr.appendChild(el("td", null, pill(t(`role.${n.role}`), n.role === "relay" ? "purple" : "accent")));
 
     const stCell = el("td");
-    stCell.appendChild(pill(online ? "online" : "offline", online ? "ok" : "bad"));
-    if (n.standby) stCell.appendChild(pill("standby", "dim"));
-    if (n.drain) stCell.appendChild(pill(autoDrained ? "auto-drain" : "drain", "warn"));
-    if (suspect) stCell.appendChild(pill("suspect", "bad"));
+    stCell.appendChild(pill(t(online ? "pill.online" : "pill.offline"), online ? "ok" : "bad"));
+    if (n.standby) stCell.appendChild(pill(t("pill.standby"), "dim"));
+    if (n.drain) stCell.appendChild(pill(t(autoDrained ? "pill.autoDrain" : "pill.drain"), "warn"));
+    if (suspect) stCell.appendChild(pill(t("pill.suspect"), "bad"));
     tr.appendChild(stCell);
 
     tr.appendChild(el("td", { class: "mono muted", text: meta?.version || "—" }));
@@ -823,7 +828,7 @@ function renderNodesTable() {
     tr.appendChild(el("td", null, el("button", {
       type: "button",
       class: `btn btn-sm ${n.drain ? "btn-ok" : "btn-warn"}`,
-      text: n.drain ? "Undrain" : "Drain",
+      text: n.drain ? t("btn.undrain") : t("btn.drain"),
       onClick: (ev) => {
         ev.stopPropagation();
         openDrainModal(n, !n.drain);
@@ -847,16 +852,16 @@ function renderEventsTable() {
   });
 
   if (!rows.length) {
-    dom.tabContent.appendChild(el("div", { class: "empty-state", text: "No events match the filter." }));
+    dom.tabContent.appendChild(el("div", { class: "empty-state", text: t("empty.events") }));
     return;
   }
 
   const table = el("table", { class: "data-table" });
   table.appendChild(el("thead", null, el("tr", null,
-    el("th", { text: "Time" }),
-    el("th", { text: "Scope" }),
-    el("th", { text: "Transition" }),
-    el("th", { text: "Reason" }),
+    el("th", { text: t("th.time") }),
+    el("th", { text: t("th.scope") }),
+    el("th", { text: t("th.transition") }),
+    el("th", { text: t("th.reason") }),
   )));
   const tbody = el("tbody");
   for (const ev of rows) {
@@ -884,6 +889,16 @@ dom.pollSelect.addEventListener("change", () => {
   schedulePoll();
 });
 dom.btnRefresh.addEventListener("click", () => fetchAll());
+dom.btnLang.addEventListener("click", () => {
+  toggleLang();
+  applyStaticI18n();
+  syncThemeButton();
+  syncLangButton();
+  if (state.topology) {
+    setLiveStatus("ok", t("live.ok", { time: formatClock(Date.now() / 1000) }));
+    renderAll();
+  }
+});
 dom.btnTheme.addEventListener("click", () => {
   const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", next);
@@ -933,7 +948,7 @@ dom.authForm.addEventListener("submit", async (ev) => {
     await fetchAll();
   } catch (err) {
     clearToken();
-    dom.authError.textContent = err instanceof AuthRequiredError ? "Invalid bearer token." : err.message;
+    dom.authError.textContent = err instanceof AuthRequiredError ? t("auth.invalid") : err.message;
     dom.authError.classList.remove("hidden");
   }
 });
@@ -969,6 +984,9 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+initLang();
+applyStaticI18n();
+syncLangButton();
 initTheme();
 fetchAll();
 schedulePoll();
