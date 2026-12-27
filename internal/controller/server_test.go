@@ -181,11 +181,21 @@ func TestRegisterRespBeforePeerSyncRace(t *testing.T) {
 	var wg sync.WaitGroup
 	var errCount atomic.Int64
 	var peerSyncTotal atomic.Int64
+	var finishedReg atomic.Int64
 
 	for i := range numAgents {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			regDone := false
+			markRegDone := func() {
+				if !regDone {
+					regDone = true
+					finishedReg.Add(1)
+				}
+			}
+			defer markRegDone()
+
 			id := uint8(idx + 1)
 			tlsCfg, err := pki.LoadClientTLSConfig(caPEM, creds[idx].c, creds[idx].k, pki.ControllerDNSName, pki.ControlALPN)
 			if err != nil {
@@ -224,6 +234,7 @@ func TestRegisterRespBeforePeerSyncRace(t *testing.T) {
 				errCount.Add(1)
 				return
 			}
+			markRegDone()
 			done := make(chan struct{})
 			go func() {
 				<-ctx.Done()
@@ -243,7 +254,14 @@ func TestRegisterRespBeforePeerSyncRace(t *testing.T) {
 		}(i)
 	}
 
-	time.Sleep(400 * time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
+	for finishedReg.Load() < numAgents && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := finishedReg.Load(); got < numAgents {
+		t.Fatalf("timed out waiting for agents to register: %d/%d completed", got, numAgents)
+	}
+	time.Sleep(100 * time.Millisecond)
 	cancel()
 	wg.Wait()
 
