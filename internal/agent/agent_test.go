@@ -376,3 +376,91 @@ func TestGracefulShutdownAutoDrainAndReconnect(t *testing.T) {
 		t.Fatal("expected relay-1 auto-drain cleared after re-registration")
 	}
 }
+
+func TestAgentHotReloadIdentityAndCRL(t *testing.T) {
+	caPEM, caKeyPEM, err := pki.GenerateCA("Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	c1a, k1a, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "n1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 1a: %v", err)
+	}
+	c1b, k1b, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "n1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 1b: %v", err)
+	}
+	c2, k2, err := pki.IssueNodeCert(caPEM, caKeyPEM, 2, "n2", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 2: %v", err)
+	}
+	_, leaf2, _, err := pki.LoadIdentity(caPEM, c2, k2)
+	if err != nil {
+		t.Fatalf("LoadIdentity node 2: %v", err)
+	}
+	revSerial2 := pki.FormatSerial(leaf2.SerialNumber)
+
+	cfg1 := Config{
+		NodeID:          1,
+		Name:            "n1",
+		Role:            control.RoleOversea,
+		ListenAddr:      "127.0.0.1:0",
+		ProbeIntervalMs: 100,
+	}
+	ag1, err := New(Options{Config: cfg1, CAPEM: caPEM, CertPEM: c1a, KeyPEM: k1a})
+	if err != nil {
+		t.Fatalf("New ag1: %v", err)
+	}
+	ag1.Start()
+	defer ag1.Close()
+
+	cfg2 := Config{
+		NodeID:          2,
+		Name:            "n2",
+		Role:            control.RoleOversea,
+		ListenAddr:      "127.0.0.1:0",
+		ProbeIntervalMs: 100,
+		StaticPeers: []control.PeerInfo{
+			{NodeID: 1, Name: "n1", Role: control.RoleOversea, Endpoint: ag1.LocalDataAddr().String(), Dial: true},
+		},
+	}
+	ag2, err := New(Options{Config: cfg2, CAPEM: caPEM, CertPEM: c2, KeyPEM: k2})
+	if err != nil {
+		t.Fatalf("New ag2: %v", err)
+	}
+	ag1.pool.SyncPeers([]control.PeerInfo{
+		{NodeID: 2, Name: "n2", Role: control.RoleOversea, Dial: false},
+	})
+	ag2.Start()
+	defer ag2.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (!ag1.pool.IsPeerUp(2) || !ag2.pool.IsPeerUp(1)) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ag1.pool.IsPeerUp(2) || !ag2.pool.IsPeerUp(1) {
+		t.Fatalf("expected initial link up (ag1->2=%v ag2->1=%v)", ag1.pool.IsPeerUp(2), ag2.pool.IsPeerUp(1))
+	}
+
+	// Invalid reload fails cleanly without affecting live link.
+	if err := ag1.Reload(cfg1, caPEM, []byte("bad"), k1b); err == nil {
+		t.Fatal("expected invalid cert reload to fail")
+	}
+	if !ag1.pool.IsPeerUp(2) {
+		t.Fatal("failed reload must not tear down live link")
+	}
+
+	// Reload node 1 with rotated cert and revoke node 2's cert -> node 2 must be dropped.
+	cfg1Next := cfg1
+	cfg1Next.RevokedSerials = []string{revSerial2}
+	if err := ag1.Reload(cfg1Next, caPEM, c1b, k1b); err != nil {
+		t.Fatalf("ag1.Reload: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ag1.pool.IsPeerUp(2) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ag1.pool.IsPeerUp(2) {
+		t.Fatal("expected node 2 session torn down after CRL reload")
+	}
+}

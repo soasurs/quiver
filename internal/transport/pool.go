@@ -909,6 +909,27 @@ func (p *PeerPool) handleHandshakeChunk(remoteAddr netip.AddrPort, pkt []byte) {
 	}
 }
 
+// UpdateIdentity validates and hot-swaps the CA pool, leaf certificate, and private key
+// used for future handshakes without interrupting active sessions.
+func (p *PeerPool) UpdateIdentity(caPEM, certPEM, keyPEM []byte) error {
+	caPool, leafCert, privKey, err := pki.LoadIdentity(caPEM, certPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("transport: update identity: %w", err)
+	}
+	p.mu.Lock()
+	p.caPool = caPool
+	p.leafCert = leafCert
+	p.privKey = privKey
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *PeerPool) identity() (*x509.CertPool, *x509.Certificate, *mldsa.PrivateKey) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.caPool, p.leafCert, p.privKey
+}
+
 func (p *PeerPool) processInboundInit(remoteAddr netip.AddrPort, hsID uint64, payload []byte) {
 	allowPeer := func(peerID uint8) bool {
 		p.mu.RLock()
@@ -924,13 +945,14 @@ func (p *PeerPool) processInboundInit(remoteAddr netip.AddrPort, hsID uint64, pa
 		p.logger.Debug("rate-limiting handshake init", "from", remoteAddr.String())
 		return
 	}
+	caPool, leafCert, privKey := p.identity()
 	sess, respChunks, err := processHandshakeInit(
 		hsID,
 		payload,
 		p.cfg.NodeID,
-		p.caPool,
-		p.leafCert,
-		p.privKey,
+		caPool,
+		leafCert,
+		privKey,
 		p.replayCache,
 		*p.revoked.Load(),
 		allowPeer,
@@ -970,7 +992,8 @@ func (p *PeerPool) processInboundResp(remoteAddr netip.AddrPort, hsID uint64, pa
 	if pending == nil {
 		return
 	}
-	sess, err := processHandshakeResp(pending, payload, p.cfg.NodeID, p.caPool, *p.revoked.Load(), time.Now())
+	caPool, _, _ := p.identity()
+	sess, err := processHandshakeResp(pending, payload, p.cfg.NodeID, caPool, *p.revoked.Load(), time.Now())
 	if err != nil {
 		p.logger.Debug("rejected inbound handshake resp", "from", remoteAddr.String(), "peer", pending.targetPeerID, "err", err)
 		return
@@ -1180,7 +1203,8 @@ func (p *PeerPool) dialLoop(ctx context.Context, peerID uint8, slot uint8, endpo
 }
 
 func (p *PeerPool) performHandshake(ctx context.Context, peerID uint8, remoteAP netip.AddrPort) (*aeadSession, error) {
-	pending, err := buildHandshakeInit(p.cfg.NodeID, peerID, p.leafCert, p.privKey, time.Now())
+	_, leafCert, privKey := p.identity()
+	pending, err := buildHandshakeInit(p.cfg.NodeID, peerID, leafCert, privKey, time.Now())
 	if err != nil {
 		return nil, err
 	}

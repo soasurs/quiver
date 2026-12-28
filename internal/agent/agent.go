@@ -42,6 +42,7 @@ type drainRequest struct {
 
 // Agent runs either as an Edge node (with TUN + source-routing FIB) or a Relay node (zero-TUN).
 type Agent struct {
+	cfgMu         sync.RWMutex
 	cfg           Config
 	opts          Options
 	logger        *slog.Logger
@@ -228,14 +229,61 @@ func (a *Agent) Start() {
 	}
 }
 
+// Reload validates and hot-swaps reloadable agent config, identity PEMs, and CRL
+// without exiting or interrupting active forwarding sessions.
+func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
+	if len(caPEM) == 0 || len(certPEM) == 0 || len(keyPEM) == 0 {
+		return errors.New("agent: reload requires CA, cert, and key PEMs")
+	}
+	if err := a.pool.UpdateIdentity(caPEM, certPEM, keyPEM); err != nil {
+		return err
+	}
+	if err := a.pool.SetRevokedSerials(cfg.RevokedSerials); err != nil {
+		return fmt.Errorf("agent: reload revoked serials: %w", err)
+	}
+
+	a.cfgMu.Lock()
+	a.cfg.RevokedSerials = cfg.RevokedSerials
+	a.cfg.ShutdownDrainMs = cfg.ShutdownDrainMs
+	a.cfg.ControllerAddr = cfg.ControllerAddr
+	a.cfg.ControllerAddrs = cfg.ControllerAddrs
+	a.cfg.ControllerDNS = cfg.ControllerDNS
+	a.cfg.ReportIntervalSec = cfg.ReportIntervalSec
+	a.opts.CAPEM = caPEM
+	a.opts.CertPEM = certPEM
+	a.opts.KeyPEM = keyPEM
+	a.cfgMu.Unlock()
+
+	a.logger.Info("agent config and identity reloaded", "revoked_serials", len(cfg.RevokedSerials))
+	return nil
+}
+
+func (a *Agent) snapshotControlTLS() (caPEM, certPEM, keyPEM []byte, serverName string, reportInterval time.Duration) {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.opts.CAPEM, a.opts.CertPEM, a.opts.KeyPEM, cmp.Or(a.cfg.ControllerDNS, pki.ControllerDNSName), a.cfg.reportInterval()
+}
+
+func (a *Agent) snapshotControllerAddrs() []string {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return append([]string(nil), a.cfg.controllerAddrs()...)
+}
+
+func (a *Agent) snapshotShutdownDrainTimeout() time.Duration {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.cfg.shutdownDrainTimeout()
+}
+
 // GracefulShutdown notifies the controller to auto-drain this node and waits for
 // traffic to shift off it before closing data-plane sockets.
 // Passing grace <= 0 uses Config.shutdownDrainTimeout().
 func (a *Agent) GracefulShutdown(grace time.Duration) error {
 	if grace <= 0 {
-		grace = a.cfg.shutdownDrainTimeout()
+		grace = a.snapshotShutdownDrainTimeout()
 	}
-	if len(a.cfg.controllerAddrs()) > 0 && grace > 0 && a.ctrlConnected.Load() {
+	if len(a.snapshotControllerAddrs()) > 0 && grace > 0 && a.ctrlConnected.Load() {
 		req := drainRequest{
 			drain:  true,
 			reason: "graceful shutdown",
@@ -490,8 +538,7 @@ func extractDstIP(pkt []byte) (netip.Addr, bool) {
 }
 
 func (a *Agent) controlLoop() {
-	addrs := a.cfg.controllerAddrs()
-	if len(addrs) == 0 {
+	if len(a.snapshotControllerAddrs()) == 0 {
 		return
 	}
 	backoff := 250 * time.Millisecond
@@ -503,9 +550,20 @@ func (a *Agent) controlLoop() {
 		if a.ctx.Err() != nil {
 			return
 		}
+		addrs := a.snapshotControllerAddrs()
+		if len(addrs) == 0 {
+			return
+		}
+		if idx >= len(addrs) {
+			idx = 0
+		}
 		addr := addrs[idx]
 		err := a.runControlSession(addr)
 		if a.ctx.Err() != nil {
+			return
+		}
+		addrs = a.snapshotControllerAddrs()
+		if len(addrs) == 0 {
 			return
 		}
 		idx = (idx + 1) % len(addrs)
@@ -534,8 +592,8 @@ func (a *Agent) controlLoop() {
 }
 
 func (a *Agent) runControlSession(ctrlAddr string) error {
-	serverName := cmp.Or(a.cfg.ControllerDNS, pki.ControllerDNSName)
-	tlsCfg, err := pki.LoadClientTLSConfig(a.opts.CAPEM, a.opts.CertPEM, a.opts.KeyPEM, serverName, pki.ControlALPN)
+	caPEM, certPEM, keyPEM, serverName, reportInterval := a.snapshotControlTLS()
+	tlsCfg, err := pki.LoadClientTLSConfig(caPEM, certPEM, keyPEM, serverName, pki.ControlALPN)
 	if err != nil {
 		return err
 	}
@@ -639,7 +697,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			sCancel()
 			return
 		}
-		ticker := time.NewTicker(a.cfg.reportInterval())
+		ticker := time.NewTicker(reportInterval)
 		defer ticker.Stop()
 
 		for {

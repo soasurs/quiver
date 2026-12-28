@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -107,6 +108,7 @@ type ServerOptions struct {
 
 type agentSession struct {
 	nodeID       uint8
+	certSerial   string
 	version      string
 	connectedAt  time.Time
 	remoteAddr   string
@@ -123,7 +125,7 @@ type agentSession struct {
 	ackEp        atomic.Uint64
 }
 
-func newAgentSession(parent context.Context, nodeID uint8, agentVersion string, stream *quic.Stream, conn *quic.Conn) *agentSession {
+func newAgentSession(parent context.Context, nodeID uint8, certSerial, agentVersion string, stream *quic.Stream, conn *quic.Conn) *agentSession {
 	ctx, cancel := context.WithCancel(parent)
 	remoteAddr := ""
 	if conn != nil && conn.RemoteAddr() != nil {
@@ -131,6 +133,7 @@ func newAgentSession(parent context.Context, nodeID uint8, agentVersion string, 
 	}
 	return &agentSession{
 		nodeID:      nodeID,
+		certSerial:  certSerial,
 		version:     agentVersion,
 		connectedAt: time.Now(),
 		remoteAddr:  remoteAddr,
@@ -206,11 +209,38 @@ func (s *agentSession) writerLoop(logger *slog.Logger) {
 	}
 }
 
+// ReloadOptions supplies updated configuration and optional TLS materials for hot reload.
+type ReloadOptions struct {
+	CAPEM          []byte
+	CertPEM        []byte
+	KeyPEM         []byte
+	HTTPAuthToken  *string
+	RevokedSerials []string
+	Policy         pce.Policy
+	Nodes          []pce.NodeSpec
+	AllowedLinks   []pce.LinkSpec
+	PathPolicies   []pce.PathPolicy
+}
+
+// ReloadResult summarizes the outcome of a controller hot reload.
+type ReloadResult struct {
+	OK              bool     `json:"ok"`
+	Nodes           int      `json:"nodes"`
+	AllowedLinks    int      `json:"allowed_links"`
+	PathPolicies    int      `json:"path_policies"`
+	RevokedSerials  int      `json:"revoked_serials"`
+	RemovedNodes    []int    `json:"removed_nodes,omitempty"`
+	RevokedSessions []int    `json:"revoked_sessions,omitempty"`
+	TLSUpdated      bool     `json:"tls_updated"`
+	Warnings        []string `json:"warnings,omitempty"`
+}
+
 // Server manages connected agents, runs PCE recomputation, and serves the HTTP API.
 type Server struct {
 	opts      ServerOptions
 	logger    *slog.Logger
 	engine    *pce.Engine
+	tlsStore  *pki.DynamicServerTLS
 	listener  *quic.Listener
 	udpConn   *net.UDPConn
 	transport *quic.Transport
@@ -221,18 +251,20 @@ type Server struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	startedAt   time.Time
-	epoch       atomic.Uint64
-	recompute   chan struct{}
-	peerSyncCh  chan struct{}
-	history     *metricsHistory
+	startedAt  time.Time
+	epoch      atomic.Uint64
+	authToken  atomic.Pointer[string]
+	reloadFn   atomic.Pointer[func() (ReloadResult, error)]
+	recompute  chan struct{}
+	peerSyncCh chan struct{}
+	history    *metricsHistory
+
+	mu          sync.RWMutex
 	revoked     map[string]struct{}
 	revokedList []string
-
-	mu        sync.RWMutex
-	sessions  map[uint8]*agentSession
-	lastFIB   map[uint8][]byte // serialized last FibPush entries per node to avoid redundant pushes
-	lastPeers map[uint8][]byte // serialized last PeerSync peers per node to avoid redundant pushes
+	sessions    map[uint8]*agentSession
+	lastFIB     map[uint8][]byte // serialized last FibPush entries per node to avoid redundant pushes
+	lastPeers   map[uint8][]byte // serialized last PeerSync peers per node to avoid redundant pushes
 }
 
 // NewServer initializes the controller listeners without starting background loops.
@@ -254,7 +286,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		revokedList = slices.Sorted(maps.Keys(revokedSet))
 	}
 
-	serverTLS, err := pki.LoadServerTLSConfig(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN)
+	tlsStore, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN)
 	if err != nil {
 		return nil, fmt.Errorf("controller: server TLS: %w", err)
 	}
@@ -268,7 +300,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	transport.SetControlQoS(udpConn)
 	tr := &quic.Transport{Conn: udpConn}
-	ln, err := tr.Listen(serverTLS, &quic.Config{
+	ln, err := tr.Listen(tlsStore.TLSConfig(), &quic.Config{
 		KeepAlivePeriod: 10 * time.Second,
 		MaxIdleTimeout:  30 * time.Second,
 	})
@@ -299,6 +331,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		opts:        opts,
 		logger:      logger,
 		engine:      engine,
+		tlsStore:    tlsStore,
 		listener:    ln,
 		udpConn:     udpConn,
 		transport:   tr,
@@ -314,6 +347,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		lastFIB:     make(map[uint8][]byte),
 		lastPeers:   make(map[uint8][]byte),
 	}
+	tok := opts.HTTPAuthToken
+	s.authToken.Store(&tok)
 	s.epoch.Store(uint64(time.Now().UnixMilli()))
 
 	if opts.HTTPAddr != "" {
@@ -405,6 +440,138 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// SetReloadFunc registers the callback used by POST /api/reload to re-read disk config.
+func (s *Server) SetReloadFunc(fn func() (ReloadResult, error)) {
+	if fn == nil {
+		s.reloadFn.Store(nil)
+		return
+	}
+	s.reloadFn.Store(&fn)
+}
+
+func (s *Server) isSerialRevoked(cert *x509.Certificate) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return pki.IsSerialRevoked(cert, s.revoked)
+}
+
+func (s *Server) currentRevokedList() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.revokedList)
+}
+
+// Reload atomically validates and applies updated TLS materials, CRL, auth token,
+// and PCE topology/policy without restarting the controller or dropping unaffected sessions.
+func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
+	revokedSet, err := pki.ParseSerialSet(opts.RevokedSerials)
+	if err != nil {
+		return ReloadResult{}, fmt.Errorf("controller: reload revoked serials: %w", err)
+	}
+	var revokedList []string
+	if len(revokedSet) > 0 {
+		revokedList = slices.Sorted(maps.Keys(revokedSet))
+	}
+
+	updateTLS := len(opts.CAPEM) > 0 || len(opts.CertPEM) > 0 || len(opts.KeyPEM) > 0
+	if updateTLS {
+		if len(opts.CAPEM) == 0 || len(opts.CertPEM) == 0 || len(opts.KeyPEM) == 0 {
+			return ReloadResult{}, errors.New("controller: reload TLS requires CA, cert, and key PEMs together")
+		}
+		if _, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN); err != nil {
+			return ReloadResult{}, fmt.Errorf("controller: reload TLS: %w", err)
+		}
+	}
+
+	removedIDs, err := s.engine.ReloadConfig(opts.Policy, opts.Nodes, opts.AllowedLinks, opts.PathPolicies, time.Now())
+	if err != nil {
+		return ReloadResult{}, fmt.Errorf("controller: reload PCE config: %w", err)
+	}
+
+	if updateTLS {
+		if err := s.tlsStore.Update(opts.CAPEM, opts.CertPEM, opts.KeyPEM); err != nil {
+			return ReloadResult{}, fmt.Errorf("controller: swap TLS: %w", err)
+		}
+	}
+	if opts.HTTPAuthToken != nil {
+		tok := *opts.HTTPAuthToken
+		s.authToken.Store(&tok)
+	}
+
+	removedSet := make(map[uint8]bool, len(removedIDs))
+	for _, id := range removedIDs {
+		removedSet[id] = true
+	}
+
+	type dropSess struct {
+		sess   *agentSession
+		reason string
+	}
+	var toDrop []dropSess
+	var revokedIDs []uint8
+
+	s.mu.Lock()
+	crlChanged := !slices.Equal(s.revokedList, revokedList)
+	s.revoked = revokedSet
+	s.revokedList = revokedList
+	if crlChanged {
+		clear(s.lastPeers)
+	}
+	// Force fresh FIB diff against new topology/policy.
+	clear(s.lastFIB)
+
+	for id, sess := range s.sessions {
+		if removedSet[id] {
+			delete(s.sessions, id)
+			delete(s.lastFIB, id)
+			delete(s.lastPeers, id)
+			toDrop = append(toDrop, dropSess{sess: sess, reason: "node removed by reload"})
+			continue
+		}
+		if sess.certSerial != "" {
+			if _, hit := revokedSet[sess.certSerial]; hit {
+				delete(s.sessions, id)
+				delete(s.lastFIB, id)
+				delete(s.lastPeers, id)
+				s.engine.SetNodeOnline(id, false, time.Now())
+				revokedIDs = append(revokedIDs, id)
+				toDrop = append(toDrop, dropSess{sess: sess, reason: "certificate revoked"})
+			}
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(revokedIDs)
+
+	for _, d := range toDrop {
+		d.sess.cancel()
+		_ = d.sess.conn.CloseWithError(1, d.reason)
+	}
+
+	s.triggerPeerSync()
+	s.triggerRecompute()
+
+	res := ReloadResult{
+		OK:              true,
+		Nodes:           len(opts.Nodes),
+		AllowedLinks:    len(opts.AllowedLinks),
+		PathPolicies:    len(opts.PathPolicies),
+		RevokedSerials:  len(revokedList),
+		RemovedNodes:    uint8sToInts(removedIDs),
+		RevokedSessions: uint8sToInts(revokedIDs),
+		TLSUpdated:      updateTLS,
+	}
+	s.logger.Info("controller config reloaded",
+		"nodes", res.Nodes,
+		"links", res.AllowedLinks,
+		"path_policies", res.PathPolicies,
+		"revoked_serials", res.RevokedSerials,
+		"removed_nodes", res.RemovedNodes,
+		"revoked_sessions", res.RevokedSessions,
+		"tls_updated", res.TLSUpdated,
+	)
+	return res, nil
+}
+
 // SetDrain updates a node's drain flag and triggers immediate PCE recomputation.
 func (s *Server) SetDrain(nodeID uint8, drain bool, reason string) bool {
 	ok := s.engine.SetDrain(nodeID, drain, reason, time.Now())
@@ -466,7 +633,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		return
 	}
 	peerCert := state.TLS.PeerCertificates[0]
-	if pki.IsSerialRevoked(peerCert, s.revoked) {
+	if s.isSerialRevoked(peerCert) {
 		s.logger.Warn("rejected revoked client certificate", "serial", pki.FormatSerial(peerCert.SerialNumber))
 		_ = conn.CloseWithError(1, "certificate revoked")
 		return
@@ -513,7 +680,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		_ = conn.CloseWithError(1, "node not allowed")
 		return
 	}
-	sess := newAgentSession(s.ctx, reg.NodeID, reg.Version, stream, conn)
+	sess := newAgentSession(s.ctx, reg.NodeID, pki.FormatSerial(peerCert.SerialNumber), reg.Version, stream, conn)
 
 	// Send MsgRegisterResp BEFORE publishing sess into s.sessions so no concurrent
 	// PeerSync or FibPush can ever overtake MsgRegisterResp on the control stream.
@@ -523,7 +690,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		Accepted:       true,
 		Peers:          peers,
 		Epoch:          s.epoch.Load(),
-		RevokedSerials: s.revokedList,
+		RevokedSerials: s.currentRevokedList(),
 	}); err != nil {
 		sess.cancel()
 		_ = conn.CloseWithError(0, "register resp failed")
@@ -648,10 +815,11 @@ func (s *Server) syncChangedPeers() {
 	}
 	s.mu.Unlock()
 
+	revokedList := s.currentRevokedList()
 	for _, c := range toSend {
 		c.sess.enqueuePeers(control.PeerSync{
 			Peers:          c.peers,
-			RevokedSerials: s.revokedList,
+			RevokedSerials: revokedList,
 		})
 	}
 }
@@ -786,7 +954,12 @@ func (s *Server) runRecompute() {
 }
 
 func (s *Server) checkHTTPAuth(r *http.Request) bool {
-	if s.opts.HTTPAuthToken == "" {
+	tokPtr := s.authToken.Load()
+	expected := ""
+	if tokPtr != nil {
+		expected = *tokPtr
+	}
+	if expected == "" {
 		return true
 	}
 	auth := r.Header.Get("Authorization")
@@ -794,7 +967,7 @@ func (s *Server) checkHTTPAuth(r *http.Request) bool {
 	if !ok {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.opts.HTTPAuthToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -975,6 +1148,20 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"node_id": idVal,
 			"drain":   req.Drain,
 		})
+	}))
+
+	mux.HandleFunc("POST /api/reload", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
+		fnPtr := s.reloadFn.Load()
+		if fnPtr == nil || *fnPtr == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "reload callback not configured"})
+			return
+		}
+		res, err := (*fnPtr)()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	}))
 
 	mux.Handle("/", dashboard.Handler())

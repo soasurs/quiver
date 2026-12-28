@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -387,6 +388,67 @@ func LoadServerTLSConfig(caPEM, certPEM, keyPEM []byte, alpn string) (*tls.Confi
 		ClientAuth:       tls.RequireAndVerifyClientCert,
 		NextProtos:       []string{alpn},
 	}, nil
+}
+
+// DynamicServerTLS holds hot-reloadable server certificate and client CA pool
+// for TLS 1.3 mTLS listeners (hybrid PQ SecP384r1MLKEM1024).
+type DynamicServerTLS struct {
+	cert   atomic.Pointer[tls.Certificate]
+	caPool atomic.Pointer[x509.CertPool]
+	base   *tls.Config
+}
+
+// NewDynamicServerTLS constructs a DynamicServerTLS configured with the given ALPN protocols.
+func NewDynamicServerTLS(caPEM, certPEM, keyPEM []byte, nextProtos ...string) (*DynamicServerTLS, error) {
+	pool, err := buildCertPool(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	d := &DynamicServerTLS{}
+	d.cert.Store(&cert)
+	d.caPool.Store(pool)
+	d.base = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		NextProtos:       append([]string(nil), nextProtos...),
+		GetConfigForClient: func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+			return d.currentConfig(), nil
+		},
+	}
+	return d, nil
+}
+
+// TLSConfig returns the *tls.Config to pass to a TLS/QUIC listener.
+func (d *DynamicServerTLS) TLSConfig() *tls.Config {
+	return d.base
+}
+
+func (d *DynamicServerTLS) currentConfig() *tls.Config {
+	c := d.base.Clone()
+	c.GetConfigForClient = nil
+	c.Certificates = []tls.Certificate{*d.cert.Load()}
+	c.ClientCAs = d.caPool.Load()
+	return c
+}
+
+// Update validates and atomically swaps the CA pool and server leaf certificate.
+func (d *DynamicServerTLS) Update(caPEM, certPEM, keyPEM []byte) error {
+	pool, err := buildCertPool(caPEM)
+	if err != nil {
+		return err
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return err
+	}
+	d.cert.Store(&cert)
+	d.caPool.Store(pool)
+	return nil
 }
 
 // LoadClientTLSConfig creates a TLS 1.3 mTLS client config using hybrid PQ key exchange (SecP384r1MLKEM1024).
