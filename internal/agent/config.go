@@ -30,31 +30,41 @@ type ControlRelayConfig struct {
 	MaxSessions    int    `json:"max_sessions,omitzero"`
 }
 
+// ControllerGroup defines one independent controller endpoint group that the agent
+// connects to concurrently (used for multi-controller HA over independent relay paths).
+type ControllerGroup struct {
+	Name  string   `json:"name,omitempty"`
+	Addrs []string `json:"addrs"`
+	DNS   string   `json:"dns,omitempty"`
+}
+
 // Config is the disk configuration for quiverd.
 type Config struct {
-	NodeID            uint8              `json:"node_id"`
-	Name              string             `json:"name"`
-	Role              control.Role       `json:"role"`
-	ListenAddr        string             `json:"listen_addr"`
-	PublicEndpoint    string             `json:"public_endpoint,omitempty"`
-	Prefixes          []string           `json:"prefixes,omitempty"`
-	FWMark            int                `json:"fwmark,omitzero"`
-	ControllerAddr    string             `json:"controller_addr,omitempty"`
-	ControllerAddrs   []string           `json:"controller_addrs,omitempty"`
-	ControllerDNS     string             `json:"controller_dns,omitempty"`
-	CAPath            string             `json:"ca_path"`
-	CertPath          string             `json:"cert_path"`
-	KeyPath           string             `json:"key_path"`
-	RevokedSerials    []string           `json:"revoked_serials,omitempty"`
-	FIBCachePath      string             `json:"fib_cache_path,omitempty"`
-	ReportIntervalSec int                `json:"report_interval_sec,omitzero"`
-	ProbeIntervalMs   int                `json:"probe_interval_ms,omitzero"`
-	ShutdownDrainMs   int                `json:"shutdown_drain_ms,omitzero"`
-	TUN               TUNConfig          `json:"tun"`
-	ControlRelay      ControlRelayConfig `json:"control_relay,omitzero"`
-	PortForwards      []forward.Rule     `json:"port_forwards,omitempty"`
-	StaticPeers       []control.PeerInfo `json:"static_peers,omitempty"`
-	StaticRoutes      []control.FibEntry `json:"static_routes,omitempty"`
+	NodeID            uint8                `json:"node_id"`
+	Name              string               `json:"name"`
+	Role              control.Role         `json:"role"`
+	ListenAddr        string               `json:"listen_addr"`
+	PublicEndpoint    string               `json:"public_endpoint,omitempty"`
+	Prefixes          []string             `json:"prefixes,omitempty"`
+	FWMark            int                  `json:"fwmark,omitzero"`
+	ControllerAddr    string               `json:"controller_addr,omitempty"`
+	ControllerAddrs   []string             `json:"controller_addrs,omitempty"`
+	ControllerDNS     string               `json:"controller_dns,omitempty"`
+	Controllers       []ControllerGroup    `json:"controllers,omitempty"`
+	CAPath            string               `json:"ca_path"`
+	CertPath          string               `json:"cert_path"`
+	KeyPath           string               `json:"key_path"`
+	RevokedSerials    []string             `json:"revoked_serials,omitempty"`
+	FIBCachePath      string               `json:"fib_cache_path,omitempty"`
+	ReportIntervalSec int                  `json:"report_interval_sec,omitzero"`
+	ProbeIntervalMs   int                  `json:"probe_interval_ms,omitzero"`
+	ShutdownDrainMs   int                  `json:"shutdown_drain_ms,omitzero"`
+	TUN               TUNConfig            `json:"tun"`
+	ControlRelay      ControlRelayConfig   `json:"control_relay,omitzero"`
+	ControlRelays     []ControlRelayConfig `json:"control_relays,omitempty"`
+	PortForwards      []forward.Rule       `json:"port_forwards,omitempty"`
+	StaticPeers       []control.PeerInfo   `json:"static_peers,omitempty"`
+	StaticRoutes      []control.FibEntry   `json:"static_routes,omitempty"`
 }
 
 // LoadConfig reads and parses a quiverd JSON configuration file.
@@ -113,4 +123,31 @@ func (c Config) controllerAddrs() []string {
 		return []string{c.ControllerAddr}
 	}
 	return nil
+}
+
+func (c Config) controllerGroups() []ControllerGroup {
+	if len(c.Controllers) > 0 {
+		return c.Controllers
+	}
+	if addrs := c.controllerAddrs(); len(addrs) > 0 {
+		return []ControllerGroup{{
+			Name:  "default",
+			Addrs: addrs,
+			DNS:   c.ControllerDNS,
+		}}
+	}
+	return nil
+}
+
+func (c Config) controlRelays() []ControlRelayConfig {
+	var out []ControlRelayConfig
+	if c.ControlRelay.Enabled {
+		out = append(out, c.ControlRelay)
+	}
+	for _, r := range c.ControlRelays {
+		if r.Enabled {
+			out = append(out, r)
+		}
+	}
+	return out
 }

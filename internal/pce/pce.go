@@ -396,6 +396,7 @@ type Engine struct {
 	pairs              map[pairKey]*pairState
 	events             []RouteEvent
 	autoDrained        map[uint8]bool
+	manualDrainReason  map[uint8]string
 	onlineNodes        map[uint8]bool
 	everOnline         map[uint8]bool
 	recentDownByTarget map[uint8]map[uint8]time.Time
@@ -448,6 +449,7 @@ func NewEngine(policy Policy) *Engine {
 		linkFamilies:       make(map[pairKey]*linkFamilyState),
 		pairs:              make(map[pairKey]*pairState),
 		autoDrained:        make(map[uint8]bool),
+		manualDrainReason:  make(map[uint8]string),
 		onlineNodes:        make(map[uint8]bool),
 		everOnline:         make(map[uint8]bool),
 		recentDownByTarget: make(map[uint8]map[uint8]time.Time),
@@ -703,6 +705,7 @@ func (e *Engine) ReloadConfig(policy Policy, nodes []NodeSpec, allowed []LinkSpe
 		if _, kept := nextNodes[id]; !kept {
 			removedNodeIDs = append(removedNodeIDs, id)
 			delete(e.autoDrained, id)
+			delete(e.manualDrainReason, id)
 			delete(e.onlineNodes, id)
 			delete(e.everOnline, id)
 			delete(e.suspectUntil, id)
@@ -791,6 +794,76 @@ func (e *Engine) SnapshotPathPolicies() []PathPolicy {
 	return out
 }
 
+// SnapshotManualDrains returns a map of nodeID -> reason for active manual operator drains.
+func (e *Engine) SnapshotManualDrains() map[uint8]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.manualDrainReason) == 0 {
+		return nil
+	}
+	out := make(map[uint8]string, len(e.manualDrainReason))
+	for id, reason := range e.manualDrainReason {
+		if n := e.nodes[id]; n != nil && n.Drain && !e.autoDrained[id] {
+			out[id] = reason
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SyncManualDrains reconciles standby manual drain state with the leader's replicated snapshot.
+// Auto-drains initiated locally on this controller are preserved unless overridden by a manual drain.
+func (e *Engine) SyncManualDrains(drains map[uint8]string, now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now()
+	}
+	changed := false
+
+	// Apply leader's manual drains.
+	for id, reason := range drains {
+		n := e.nodes[id]
+		if n == nil {
+			continue
+		}
+		delete(e.autoDrained, id)
+		prevReason, hadManual := e.manualDrainReason[id]
+		e.manualDrainReason[id] = reason
+		if !n.Drain || !hadManual || prevReason != reason {
+			if !n.Drain {
+				n.Drain = true
+				msg := fmt.Sprintf("node %d (%s) drained (replicated)", id, n.Name)
+				if reason != "" {
+					msg += ": " + reason
+				}
+				e.recordEventLocked(RouteEvent{Timestamp: now, SrcNode: id, Reason: msg})
+			}
+			changed = true
+		}
+	}
+
+	// Clear manual drains no longer present on leader.
+	for id := range e.manualDrainReason {
+		if _, keep := drains[id]; keep {
+			continue
+		}
+		delete(e.manualDrainReason, id)
+		if n := e.nodes[id]; n != nil && n.Drain && !e.autoDrained[id] {
+			n.Drain = false
+			e.recordEventLocked(RouteEvent{
+				Timestamp: now,
+				SrcNode:   id,
+				Reason:    fmt.Sprintf("node %d (%s) undrained (replicated)", id, n.Name),
+			})
+			changed = true
+		}
+	}
+	return changed
+}
+
 // SetDrain marks a node drained or active for graceful maintenance (manual operator override).
 func (e *Engine) SetDrain(nodeID uint8, drain bool, reason string, now time.Time) bool {
 	e.mu.Lock()
@@ -800,6 +873,11 @@ func (e *Engine) SetDrain(nodeID uint8, drain bool, reason string, now time.Time
 		return false
 	}
 	delete(e.autoDrained, nodeID)
+	if drain {
+		e.manualDrainReason[nodeID] = reason
+	} else {
+		delete(e.manualDrainReason, nodeID)
+	}
 	if n.Drain == drain {
 		return true
 	}

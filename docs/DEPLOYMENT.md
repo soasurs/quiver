@@ -118,13 +118,22 @@ Some cloud VPC gateways advertise `eth0` MTU `1500` while silently clamping or f
     ```
   - Pure relay nodes (`tun.enabled=false`) do not terminate TCP and work well with `fq_codel`.
 
-## 6. Rolling Upgrades & Certificate Revocation
+## 6. Hot Reload, Controller HA & Revocation
 
+- **Zero-downtime hot reload**:
+  - `quiver-ctrl` supports `systemctl reload quiver-ctrl` (`SIGHUP`) or `quiverctl reload` (`POST /api/reload`) to atomically reload TLS certificates, `revoked_serials`, `http_auth_token`, PCE policy, `nodes`, `allowed_links`, and `path_policies` while preserving runtime drain flags and unaffected agent sessions. Removed or revoked node sessions are torn down immediately.
+  - `quiverd` supports `systemctl reload quiverd` (`SIGHUP`) to rotate CA/leaf certificates, `revoked_serials`, controller addresses, and `shutdown_drain_ms` without interrupting active data-plane tunnels.
+- **Multi-controller HA (recommended: 3 controllers)**:
+  - No additional firewall ports are required — peer traffic shares `:9443/udp` via `quiver-ha-v1` ALPN.
+  - Enable `ha` in `/etc/quiver/controller.json` on all three controllers with unique `id`, descending `priority` (e.g., `100`, `80`, `60`), and mutual `peers` lists.
+  - Ensure each controller host has `controller.pem` (carrying `DNS:controller.quiver.internal` and `URI:spiffe://quiver/controller`), `controller.key` (`0600` owned by `quiver-ctrl`), and the `0751` `/etc/quiver` cross-user layout above.
+  - Configure `control_relays` on relay nodes (one port per controller) and `controllers` groups on domestic edges so every edge maintains concurrent sessions across independent relay paths.
+  - Trigger a controlled leadership handoff before maintenance with `POST /api/ha/stepdown` (authenticated).
 - **Rolling upgrades**: Drain or restart in waves so backup/standby paths carry traffic:
   1. Optional: `quiverctl drain --id <node> --reason "upgrade"`
   2. Atomically replace binary: `sudo install -m 0755 quiverd.new /usr/local/bin/quiverd && sudo systemctl restart quiverd`
   3. Confirm node returns online in `quiverctl topology`, then `quiverctl undrain --id <node>`.
 - **Certificate revocation**:
   1. `quiverctl pki serial --cert /path/to/compromised.pem`
-  2. Add the serial to `revoked_serials` in `/etc/quiver/controller.json` and restart `quiver-ctrl`.
-  3. Active control and data-plane sessions presenting that certificate are rejected and torn down immediately.
+  2. Add the serial to `revoked_serials` in `/etc/quiver/controller.json` and run `quiverctl reload` (or `systemctl reload quiver-ctrl`).
+  3. Active control and data-plane sessions presenting that certificate are rejected and torn down immediately, and updated CRLs are pushed to remaining agents via `peer_sync`.

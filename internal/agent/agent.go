@@ -40,26 +40,34 @@ type drainRequest struct {
 	done   chan error
 }
 
+type agentCtrlSession struct {
+	groupIdx   int
+	addr       string
+	linkNotify chan struct{}
+	drainCh    chan drainRequest
+	isLeader   atomic.Bool
+	leaderID   atomic.Pointer[string]
+}
+
 // Agent runs either as an Edge node (with TUN + source-routing FIB) or a Relay node (zero-TUN).
 type Agent struct {
-	cfgMu         sync.RWMutex
-	cfg           Config
-	opts          Options
-	logger        *slog.Logger
-	fib           *fib.Store
-	pool          *transport.PeerPool
-	ctrlRelay     *transport.UDPRelay
-	fwd           *forward.Manager
-	tunDev        tun.Device
-	ownsTUN       bool
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	linkNotify    chan struct{}
-	drainCh       chan drainRequest
-	ctrlConnected atomic.Bool
-	rxLocalBufs   [transport.MaxBatchSize][]byte
-	rxLocalSizes  [transport.MaxBatchSize]int
+	cfgMu        sync.RWMutex
+	cfg          Config
+	opts         Options
+	logger       *slog.Logger
+	fib          *fib.Store
+	pool         *transport.PeerPool
+	ctrlRelays   []*transport.UDPRelay
+	fwd          *forward.Manager
+	tunDev       tun.Device
+	ownsTUN      bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	ctrlMu       sync.RWMutex
+	ctrlSessions map[int]*agentCtrlSession
+	rxLocalBufs  [transport.MaxBatchSize][]byte
+	rxLocalSizes [transport.MaxBatchSize]int
 }
 
 // New constructs an Agent and prepares its QUIC peer pool and optional TUN device.
@@ -106,16 +114,15 @@ func New(opts Options) (*Agent, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &Agent{
-		cfg:        cfg,
-		opts:       opts,
-		logger:     logger,
-		fib:        fibStore,
-		tunDev:     dev,
-		ownsTUN:    ownsTUN,
-		ctx:        ctx,
-		cancel:     cancel,
-		linkNotify: make(chan struct{}, 1),
-		drainCh:    make(chan drainRequest, 1),
+		cfg:          cfg,
+		opts:         opts,
+		logger:       logger,
+		fib:          fibStore,
+		tunDev:       dev,
+		ownsTUN:      ownsTUN,
+		ctx:          ctx,
+		cancel:       cancel,
+		ctrlSessions: make(map[int]*agentCtrlSession),
 	}
 
 	pool, err := transport.NewPeerPool(transport.Config{
@@ -131,10 +138,7 @@ func New(opts Options) (*Agent, error) {
 		OnDataBatch:    a.handleIncomingBatch,
 		OnLinkChange: func(peerID uint8, up bool) {
 			logger.Info("link state changed", "peer", peerID, "up", up)
-			select {
-			case a.linkNotify <- struct{}{}:
-			default:
-			}
+			a.fanOutLinkNotify()
 		},
 	})
 	if err != nil {
@@ -146,37 +150,40 @@ func New(opts Options) (*Agent, error) {
 	}
 	a.pool = pool
 
-	if cfg.ControlRelay.Enabled {
+	for i, rc := range cfg.controlRelays() {
 		var idle time.Duration
-		if cfg.ControlRelay.IdleTimeoutSec > 0 {
-			idle = time.Duration(cfg.ControlRelay.IdleTimeoutSec) * time.Second
+		if rc.IdleTimeoutSec > 0 {
+			idle = time.Duration(rc.IdleTimeoutSec) * time.Second
 		}
 		relay, err := transport.NewUDPRelay(transport.UDPRelayConfig{
-			ListenAddr:  cfg.ControlRelay.ListenAddr,
-			TargetAddr:  cfg.ControlRelay.TargetAddr,
+			ListenAddr:  rc.ListenAddr,
+			TargetAddr:  rc.TargetAddr,
 			FWMark:      cfg.FWMark,
 			ControlQoS:  true,
 			IdleTimeout: idle,
-			MaxSessions: cfg.ControlRelay.MaxSessions,
-			Logger:      logger.With("component", "ctrl_relay"),
+			MaxSessions: rc.MaxSessions,
+			Logger:      logger.With("component", "ctrl_relay", "idx", i),
 		})
 		if err != nil {
+			for _, prev := range a.ctrlRelays {
+				_ = prev.Close()
+			}
 			_ = pool.Close()
 			if ownsTUN && dev != nil {
 				_ = dev.Close()
 			}
 			cancel()
-			return nil, fmt.Errorf("agent: control relay: %w", err)
+			return nil, fmt.Errorf("agent: control relay[%d]: %w", i, err)
 		}
-		a.ctrlRelay = relay
+		a.ctrlRelays = append(a.ctrlRelays, relay)
 	}
 
 	if len(cfg.PortForwards) > 0 {
 		// Pass fwmark=0 so forwarded connections route normally into the overlay TUN (qv0).
 		fwdMgr, err := forward.NewManager(cfg.PortForwards, 0, logger.With("component", "forward"))
 		if err != nil {
-			if a.ctrlRelay != nil {
-				_ = a.ctrlRelay.Close()
+			for _, prev := range a.ctrlRelays {
+				_ = prev.Close()
 			}
 			_ = pool.Close()
 			if ownsTUN && dev != nil {
@@ -194,12 +201,24 @@ func New(opts Options) (*Agent, error) {
 	return a, nil
 }
 
-// LocalControlRelayAddr returns the bound transparent UDP control relay address, or nil if disabled.
+// LocalControlRelayAddr returns the first bound transparent UDP control relay address, or nil if disabled.
 func (a *Agent) LocalControlRelayAddr() net.Addr {
-	if a.ctrlRelay == nil {
+	if len(a.ctrlRelays) == 0 {
 		return nil
 	}
-	return a.ctrlRelay.LocalAddr()
+	return a.ctrlRelays[0].LocalAddr()
+}
+
+// LocalControlRelayAddrs returns all bound transparent UDP control relay addresses.
+func (a *Agent) LocalControlRelayAddrs() []net.Addr {
+	if len(a.ctrlRelays) == 0 {
+		return nil
+	}
+	out := make([]net.Addr, 0, len(a.ctrlRelays))
+	for _, r := range a.ctrlRelays {
+		out = append(out, r.LocalAddr())
+	}
+	return out
 }
 
 // LocalDataAddr returns the agent's bound data-plane UDP address.
@@ -212,11 +231,11 @@ func (a *Agent) FIB() *fib.Store {
 	return a.fib
 }
 
-// Start launches the peer pool, optional control relay, TUN reader (if edge), and controller client.
+// Start launches the peer pool, optional control relays, TUN reader (if edge), and controller clients.
 func (a *Agent) Start() {
 	a.pool.Start()
-	if a.ctrlRelay != nil {
-		a.ctrlRelay.Start()
+	for _, r := range a.ctrlRelays {
+		r.Start()
 	}
 	if a.fwd != nil {
 		a.fwd.Start()
@@ -224,8 +243,12 @@ func (a *Agent) Start() {
 	if a.tunDev != nil {
 		a.wg.Go(a.tunReadLoop)
 	}
-	if len(a.cfg.controllerAddrs()) > 0 {
-		a.wg.Go(a.controlLoop)
+	groups := a.snapshotControllerGroups()
+	for i := range groups {
+		idx := i
+		a.wg.Go(func() {
+			a.controlLoopForGroup(idx)
+		})
 	}
 }
 
@@ -248,6 +271,7 @@ func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
 	a.cfg.ControllerAddr = cfg.ControllerAddr
 	a.cfg.ControllerAddrs = cfg.ControllerAddrs
 	a.cfg.ControllerDNS = cfg.ControllerDNS
+	a.cfg.Controllers = cfg.Controllers
 	a.cfg.ReportIntervalSec = cfg.ReportIntervalSec
 	a.opts.CAPEM = caPEM
 	a.opts.CertPEM = certPEM
@@ -258,16 +282,37 @@ func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
 	return nil
 }
 
-func (a *Agent) snapshotControlTLS() (caPEM, certPEM, keyPEM []byte, serverName string, reportInterval time.Duration) {
+func (a *Agent) snapshotControlTLS(groupDNS string) (caPEM, certPEM, keyPEM []byte, serverName string, reportInterval time.Duration) {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	return a.opts.CAPEM, a.opts.CertPEM, a.opts.KeyPEM, cmp.Or(a.cfg.ControllerDNS, pki.ControllerDNSName), a.cfg.reportInterval()
+	sn := cmp.Or(groupDNS, a.cfg.ControllerDNS, pki.ControllerDNSName)
+	return a.opts.CAPEM, a.opts.CertPEM, a.opts.KeyPEM, sn, a.cfg.reportInterval()
 }
 
-func (a *Agent) snapshotControllerAddrs() []string {
+func (a *Agent) snapshotControllerGroups() []ControllerGroup {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	return append([]string(nil), a.cfg.controllerAddrs()...)
+	src := a.cfg.controllerGroups()
+	out := make([]ControllerGroup, len(src))
+	for i, g := range src {
+		out[i] = ControllerGroup{
+			Name:  g.Name,
+			Addrs: append([]string(nil), g.Addrs...),
+			DNS:   g.DNS,
+		}
+	}
+	return out
+}
+
+func (a *Agent) fanOutLinkNotify() {
+	a.ctrlMu.RLock()
+	for _, sess := range a.ctrlSessions {
+		select {
+		case sess.linkNotify <- struct{}{}:
+		default:
+		}
+	}
+	a.ctrlMu.RUnlock()
 }
 
 func (a *Agent) snapshotShutdownDrainTimeout() time.Duration {
@@ -276,65 +321,78 @@ func (a *Agent) snapshotShutdownDrainTimeout() time.Duration {
 	return a.cfg.shutdownDrainTimeout()
 }
 
-// GracefulShutdown notifies the controller to auto-drain this node and waits for
+// GracefulShutdown notifies all connected controllers to auto-drain this node and waits for
 // traffic to shift off it before closing data-plane sockets.
 // Passing grace <= 0 uses Config.shutdownDrainTimeout().
 func (a *Agent) GracefulShutdown(grace time.Duration) error {
 	if grace <= 0 {
 		grace = a.snapshotShutdownDrainTimeout()
 	}
-	if len(a.snapshotControllerAddrs()) > 0 && grace > 0 && a.ctrlConnected.Load() {
-		req := drainRequest{
-			drain:  true,
-			reason: "graceful shutdown",
-			done:   make(chan error, 1),
-		}
-		enqTimer := time.NewTimer(200 * time.Millisecond)
-		enqueued := false
-		select {
-		case a.drainCh <- req:
-			enqueued = true
-		case <-enqTimer.C:
-		case <-a.ctx.Done():
-		}
-		enqTimer.Stop()
+	a.ctrlMu.RLock()
+	sessions := make([]*agentCtrlSession, 0, len(a.ctrlSessions))
+	for _, sess := range a.ctrlSessions {
+		sessions = append(sessions, sess)
+	}
+	a.ctrlMu.RUnlock()
 
-		if enqueued {
-			waitTimer := time.NewTimer(min(grace, 500*time.Millisecond))
-			var sendErr error
-			sent := false
+	if len(sessions) > 0 && grace > 0 {
+		var doneChs []chan error
+		enqDeadline := time.Now().Add(200 * time.Millisecond)
+		for _, sess := range sessions {
+			done := make(chan error, 1)
+			req := drainRequest{
+				drain:  true,
+				reason: "graceful shutdown",
+				done:   done,
+			}
+			rem := max(time.Until(enqDeadline), 10*time.Millisecond)
+			t := time.NewTimer(rem)
 			select {
-			case sendErr = <-req.done:
-				sent = sendErr == nil
-			case <-waitTimer.C:
+			case sess.drainCh <- req:
+				doneChs = append(doneChs, done)
+			case <-t.C:
 			case <-a.ctx.Done():
 			}
-			waitTimer.Stop()
+			t.Stop()
+		}
 
-			if sent {
-				a.logger.Info("graceful shutdown drain sent, waiting for traffic shift", "grace", grace)
-				t := time.NewTimer(grace)
+		anySent := false
+		if len(doneChs) > 0 {
+			waitTimer := time.NewTimer(min(grace, 500*time.Millisecond))
+			for _, ch := range doneChs {
 				select {
-				case <-t.C:
+				case err := <-ch:
+					if err == nil {
+						anySent = true
+					}
+				case <-waitTimer.C:
 				case <-a.ctx.Done():
-					t.Stop()
 				}
-			} else if sendErr != nil {
-				a.logger.Debug("graceful shutdown drain send failed", "err", sendErr)
+			}
+			waitTimer.Stop()
+		}
+
+		if anySent {
+			a.logger.Info("graceful shutdown drain sent, waiting for traffic shift", "grace", grace, "controllers", len(doneChs))
+			t := time.NewTimer(grace)
+			select {
+			case <-t.C:
+			case <-a.ctx.Done():
+				t.Stop()
 			}
 		}
 	}
 	return a.Close()
 }
 
-// Close shuts down the agent, port forwarders, control relay, peer pool, and TUN device.
+// Close shuts down the agent, port forwarders, control relays, peer pool, and TUN device.
 func (a *Agent) Close() error {
 	a.cancel()
 	if a.fwd != nil {
 		_ = a.fwd.Close()
 	}
-	if a.ctrlRelay != nil {
-		_ = a.ctrlRelay.Close()
+	for _, r := range a.ctrlRelays {
+		_ = r.Close()
 	}
 	if a.tunDev != nil {
 		_ = a.tunDev.Close()
@@ -537,10 +595,7 @@ func extractDstIP(pkt []byte) (netip.Addr, bool) {
 	}
 }
 
-func (a *Agent) controlLoop() {
-	if len(a.snapshotControllerAddrs()) == 0 {
-		return
-	}
+func (a *Agent) controlLoopForGroup(groupIdx int) {
 	backoff := 250 * time.Millisecond
 	const maxBackoff = 10 * time.Second
 	idx := 0
@@ -550,22 +605,29 @@ func (a *Agent) controlLoop() {
 		if a.ctx.Err() != nil {
 			return
 		}
-		addrs := a.snapshotControllerAddrs()
-		if len(addrs) == 0 {
+		groups := a.snapshotControllerGroups()
+		if groupIdx >= len(groups) || len(groups[groupIdx].Addrs) == 0 {
 			return
 		}
-		if idx >= len(addrs) {
+		grp := groups[groupIdx]
+		if idx >= len(grp.Addrs) {
 			idx = 0
 		}
-		addr := addrs[idx]
-		err := a.runControlSession(addr)
+		addr := grp.Addrs[idx]
+		startedAt := time.Now()
+		err := a.runControlSession(groupIdx, grp.Name, grp.DNS, addr)
 		if a.ctx.Err() != nil {
 			return
 		}
-		addrs = a.snapshotControllerAddrs()
-		if len(addrs) == 0 {
+		if time.Since(startedAt) > 5*time.Second {
+			backoff = 250 * time.Millisecond
+			failsInCycle = 0
+		}
+		groups = a.snapshotControllerGroups()
+		if groupIdx >= len(groups) || len(groups[groupIdx].Addrs) == 0 {
 			return
 		}
+		addrs := groups[groupIdx].Addrs
 		idx = (idx + 1) % len(addrs)
 		failsInCycle++
 
@@ -576,6 +638,7 @@ func (a *Agent) controlLoop() {
 			failsInCycle = 0
 		}
 		a.logger.Warn("controller session lost, entering Fail-Static and retrying",
+			"group", cmp.Or(grp.Name, fmt.Sprintf("%d", groupIdx)),
 			"addr", addr,
 			"next_addr", addrs[idx],
 			"err", err,
@@ -591,8 +654,8 @@ func (a *Agent) controlLoop() {
 	}
 }
 
-func (a *Agent) runControlSession(ctrlAddr string) error {
-	caPEM, certPEM, keyPEM, serverName, reportInterval := a.snapshotControlTLS()
+func (a *Agent) runControlSession(groupIdx int, groupName, groupDNS, ctrlAddr string) error {
+	caPEM, certPEM, keyPEM, serverName, reportInterval := a.snapshotControlTLS(groupDNS)
 	tlsCfg, err := pki.LoadClientTLSConfig(caPEM, certPEM, keyPEM, serverName, pki.ControlALPN)
 	if err != nil {
 		return err
@@ -665,10 +728,43 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			a.logger.Warn("invalid revoked_serials in register_resp", "err", err)
 		}
 	}
-	a.pool.SyncPeers(resp.Peers)
-	a.logger.Info("registered with controller", "addr", ctrlAddr, "peers", len(resp.Peers), "epoch", resp.Epoch)
-	a.ctrlConnected.Store(true)
-	defer a.ctrlConnected.Store(false)
+	isLeader := resp.IsLeader || resp.LeaderID == ""
+	if isLeader {
+		a.pool.SyncPeers(resp.Peers)
+	}
+	role := "standby"
+	if isLeader {
+		role = "leader"
+	}
+	a.logger.Info("registered with controller",
+		"group", cmp.Or(groupName, fmt.Sprintf("%d", groupIdx)),
+		"addr", ctrlAddr,
+		"role", role,
+		"leader_id", resp.LeaderID,
+		"peers", len(resp.Peers),
+		"epoch", resp.Epoch,
+	)
+
+	sess := &agentCtrlSession{
+		groupIdx:   groupIdx,
+		addr:       ctrlAddr,
+		linkNotify: make(chan struct{}, 1),
+		drainCh:    make(chan drainRequest, 1),
+	}
+	sess.isLeader.Store(isLeader)
+	lid := resp.LeaderID
+	sess.leaderID.Store(&lid)
+
+	a.ctrlMu.Lock()
+	a.ctrlSessions[groupIdx] = sess
+	a.ctrlMu.Unlock()
+	defer func() {
+		a.ctrlMu.Lock()
+		if a.ctrlSessions[groupIdx] == sess {
+			delete(a.ctrlSessions, groupIdx)
+		}
+		a.ctrlMu.Unlock()
+	}()
 
 	sCtx, sCancel := context.WithCancel(a.ctx)
 	defer sCancel()
@@ -704,7 +800,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			select {
 			case <-sCtx.Done():
 				return
-			case req := <-a.drainCh:
+			case req := <-sess.drainCh:
 				err := control.WriteMessage(stream, control.MsgNodeDrain, control.NodeDrain{
 					NodeID: a.cfg.NodeID,
 					Drain:  req.drain,
@@ -720,7 +816,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 					sCancel()
 					return
 				}
-			case <-a.linkNotify:
+			case <-sess.linkNotify:
 				if err := sendReport(); err != nil {
 					sCancel()
 					return
@@ -750,6 +846,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 			case control.MsgPeerSync:
 				ps, err := control.DecodePayload[control.PeerSync](env)
 				if err == nil {
+					sess.isLeader.Store(true)
 					if ps.RevokedSerials != nil {
 						if err := a.pool.SetRevokedSerials(ps.RevokedSerials); err != nil {
 							a.logger.Warn("invalid revoked_serials in peer_sync", "err", err)
@@ -762,6 +859,7 @@ func (a *Agent) runControlSession(ctrlAddr string) error {
 				if err != nil {
 					continue
 				}
+				sess.isLeader.Store(true)
 				applied, err := a.fib.Replace(fp.Epoch, fp.Entries)
 				if err != nil {
 					a.logger.Warn("FIB apply error", "epoch", fp.Epoch, "err", err)

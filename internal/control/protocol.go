@@ -27,13 +27,18 @@ const (
 )
 
 const (
-	MsgRegister     = "register"
-	MsgRegisterResp = "register_resp"
-	MsgPeerSync     = "peer_sync"
-	MsgLinkReport   = "link_report"
-	MsgFibPush      = "fib_push"
-	MsgFibAck       = "fib_ack"
-	MsgNodeDrain    = "node_drain"
+	MsgRegister        = "register"
+	MsgRegisterResp    = "register_resp"
+	MsgPeerSync        = "peer_sync"
+	MsgLinkReport      = "link_report"
+	MsgFibPush         = "fib_push"
+	MsgFibAck          = "fib_ack"
+	MsgNodeDrain       = "node_drain"
+	MsgHAVoteReq       = "ha_vote_req"
+	MsgHAVoteResp      = "ha_vote_resp"
+	MsgHAHeartbeat     = "ha_heartbeat"
+	MsgHAHeartbeatResp = "ha_heartbeat_resp"
+	MsgHAStepDown      = "ha_step_down"
 )
 
 var (
@@ -75,6 +80,9 @@ type RegisterResp struct {
 	Peers          []PeerInfo `json:"peers,omitempty"`
 	Epoch          uint64     `json:"epoch,omitzero"`
 	RevokedSerials []string   `json:"revoked_serials,omitempty"`
+	IsLeader       bool       `json:"is_leader,omitzero"`
+	LeaderID       string     `json:"leader_id,omitempty"`
+	Term           uint64     `json:"term,omitzero"`
 }
 
 // PeerSync replaces an agent's allowed direct neighbor set.
@@ -127,6 +135,45 @@ type FibAck struct {
 type NodeDrain struct {
 	NodeID uint8  `json:"node_id"`
 	Drain  bool   `json:"drain"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// HAVoteReq is sent by a controller candidate requesting quorum votes.
+type HAVoteReq struct {
+	Term        uint64 `json:"term"`
+	CandidateID string `json:"candidate_id"`
+	Priority    int    `json:"priority"`
+}
+
+// HAVoteResp replies to an HAVoteReq.
+type HAVoteResp struct {
+	Term    uint64 `json:"term"`
+	VoterID string `json:"voter_id"`
+	Granted bool   `json:"granted"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// HAHeartbeat is sent periodically by the active leader to maintain its quorum lease
+// and replicate manual operator drain state to standby controllers.
+type HAHeartbeat struct {
+	Term         uint64           `json:"term"`
+	LeaderID     string           `json:"leader_id"`
+	Priority     int              `json:"priority"`
+	Epoch        uint64           `json:"epoch,omitzero"`
+	ManualDrains map[uint8]string `json:"manual_drains,omitempty"`
+}
+
+// HAHeartbeatResp acknowledges an HAHeartbeat.
+type HAHeartbeatResp struct {
+	Term   uint64 `json:"term"`
+	FromID string `json:"from_id"`
+	OK     bool   `json:"ok"`
+}
+
+// HAStepDown notifies peer controllers that the leader is relinquishing leadership.
+type HAStepDown struct {
+	Term   uint64 `json:"term"`
+	FromID string `json:"from_id"`
 	Reason string `json:"reason,omitempty"`
 }
 

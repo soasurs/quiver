@@ -102,7 +102,7 @@ Total outer encapsulation overhead per `DATA` packet:
 - **PKI:** `ML-DSA-65` (FIPS 204) Root CA managed by `quiverctl pki`.
   - Node certificate: `DNSNames: ["node-<id>.quiver.internal", "<name>"]`, `URIs: ["spiffe://quiver/node/<id>"]`.
   - Controller certificate: `DNSNames: ["controller.quiver.internal", ...]`, `URIs: ["spiffe://quiver/controller"]`.
-- **TLS (Control Plane):** Standard upstream `quic-go` running TLS 1.3 mutual authentication (`quiver-ctrl-v1`) with `CurvePreferences: [SecP384r1MLKEM1024]`. Clients pin the server leaf certificate to `spiffe://quiver/controller` via `VerifyPeerCertificate`. Both control and data planes enforce `revoked_serials`.
+- **TLS (Control Plane & HA):** Standard upstream `quic-go` running TLS 1.3 mutual authentication on `:9443/udp` with ALPN multiplexing (`quiver-ctrl-v1` for agents, `quiver-ha-v1` for controller peers) and `CurvePreferences: [SecP384r1MLKEM1024]`. Clients pin the server leaf certificate to `spiffe://quiver/controller` via `VerifyPeerCertificate`. Both control and data planes enforce `revoked_serials`.
 
 ---
 
@@ -143,16 +143,27 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
 | `type` | Direction | Trigger | Purpose |
 | :--- | :---: | :--- | :--- |
 | `register` | Agent → Ctrl | Connect/reconnect | Report `node_id`, `name`, `role`, `endpoint`, `prefixes[]`, `version` |
-| `register_resp` | Ctrl → Agent | Response | Acceptance, initial `peers[]`, current `epoch`, `revoked_serials[]` |
+| `register_resp` | Ctrl → Agent | Response | Acceptance, initial `peers[]` (omitted on standby), current `epoch`, `revoked_serials[]`, `is_leader`, `leader_id`, `term` |
 | `peer_sync` | Ctrl → Agent | Topology/family/CRL change | Debounced diff `peers[]` (`endpoint_v6`, `active_family`, `dial`) + `revoked_serials[]` |
 | `link_report` | Agent → Ctrl | Every `5s` + link flip | Per-peer per-family metrics (`family`, `up`, `rtt_p50_ms`, `rtt_p95_ms`, `jitter_ms`, `loss_pct`, `tx_bps`, `rx_bps`) |
 | `fib_push` | Ctrl → Agent | PCE route change | Monotonic `epoch` + complete prefix entries (`primary_path`, `backup_path`) |
 | `fib_ack` | Agent → Ctrl | After FIB apply | Confirms converged `epoch` |
 | `node_drain` | Agent → Ctrl / API | Maintenance | Drain or undrain a node (`MsgNodeDrain` on QUIC stream restricted to self: `nd.NodeID == reg.NodeID`) |
+| `ha_vote_req` / `ha_vote_resp` | Ctrl ↔ Ctrl | Election (`quiver-ha-v1`) | Priority-weighted quorum election with leader-lease disruption guard |
+| `ha_heartbeat` / `ha_heartbeat_resp` | Leader ↔ Peer | Every `heartbeat_ms` (`1500ms`) | Quorum lease renewal, epoch sync, and manual drain state replication |
+| `ha_step_down` | Leader → Peers | Shutdown / API | Voluntary leadership handoff without waiting for lease expiry |
 
 - **Authoritative Registration:** When `controller.json` defines `nodes`, unknown `NodeID`s are rejected and static `name`, `role`, `prefixes`, and `endpoint` fields cannot be overwritten by agents.
 - **Ordering Guarantee:** `register_resp` is sent on the control stream *before* publishing the session into the controller's active session map, ensuring `peer_sync`/`fib_push` can never overtake `register_resp`.
-- **Management API (`http_addr`):** Supports TCP (e.g., `127.0.0.1:9090`) or `unix:///path/to/sock` (`0600`). When `http_auth_token` is set, `/api/topology`, `/api/events`, and `POST /api/nodes/{id}/drain` require `Authorization: Bearer <token>` (constant-time check); unauthenticated `GET /healthz` returns only `{"ok": true}`.
+- **Management API (`http_addr`):** Supports TCP (e.g., `127.0.0.1:9090`) or `unix:///path/to/sock` (`0600`). When `http_auth_token` is set, `/api/topology`, `/api/events`, `/api/history`, `POST /api/nodes/{id}/drain`, `POST /api/ha/stepdown`, and `POST /api/reload` require `Authorization: Bearer <token>` (constant-time check); unauthenticated `GET /healthz` returns only `{"ok": true}`. Standby controllers return `409 Conflict` for drain mutations.
+
+### 4.1 Multi-Controller Quorum HA (`quiver-ha-v1`)
+
+- Shares the existing `:9443/udp` QUIC listener via ALPN multiplexing (`quiver-ha-v1`). Controller peers authenticate with certificates carrying `spiffe://quiver/controller` (regular node certificates are rejected).
+- **Quorum:** `(1 + len(peers)) / 2 + 1`. Leaders step down automatically if quorum heartbeats lapse beyond `lease_ms` (`6000ms` default), preventing split-brain.
+- **Priority Election & Disruption Guard:** Higher `priority` values wait a shorter election offset after lease expiry so preferred controllers win healthy elections. Voters refuse vote requests while an active leader lease is valid.
+- **Hot Standbys:** Standbys accept agent connections, maintain warm link/PCE state for dashboard visibility, and receive replicated `manual_drains` and monotonic `epoch` values via heartbeats, but never advance the global epoch or emit `peer_sync`/`fib_push` until promoted.
+- **Multi-Controller Agents:** Agents accept `controllers` (list of independent endpoint groups, e.g., primary/backup relays) and `control_relays` (multiple transparent UDP relay listeners), connecting concurrently to all groups while fanning out urgent link notifications and graceful-shutdown drains.
 
 ---
 

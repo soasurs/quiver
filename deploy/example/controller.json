@@ -7,6 +7,17 @@
   "key_path": "/etc/quiver/controller.key",
   "revoked_serials": [],
   "warmup_sec": 15,
+  "ha": {
+    "enabled": false,
+    "id": "ctrl-a",
+    "priority": 100,
+    "lease_ms": 6000,
+    "heartbeat_ms": 1500,
+    "peers": [
+      { "id": "ctrl-b", "addr": "203.0.113.11:9443", "priority": 80 },
+      { "id": "ctrl-c", "addr": "203.0.113.13:9443", "priority": 60 }
+    ]
+  },
   "policy": {
     "tail_weight": 0.5,
     "jitter_weight": 1.0,

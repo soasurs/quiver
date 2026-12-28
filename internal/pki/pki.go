@@ -29,6 +29,7 @@ const (
 	ControllerDNSName = "controller.quiver.internal"
 	DataALPN          = "quiver-v2"
 	ControlALPN       = "quiver-ctrl-v1"
+	ClusterALPN       = "quiver-ha-v1"
 	DefaultCAValidity = 10 * 365 * 24 * time.Hour
 	DefaultCertValid  = 365 * 24 * time.Hour
 )
@@ -452,7 +453,7 @@ func (d *DynamicServerTLS) Update(caPEM, certPEM, keyPEM []byte) error {
 }
 
 // LoadClientTLSConfig creates a TLS 1.3 mTLS client config using hybrid PQ key exchange (SecP384r1MLKEM1024).
-// When alpn is ControlALPN, it additionally pins the server leaf certificate to the controller SPIFFE URI SAN.
+// When alpn is ControlALPN or ClusterALPN, it additionally pins the server leaf certificate to the controller SPIFFE URI SAN.
 func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string) (*tls.Config, error) {
 	pool, err := buildCertPool(caPEM)
 	if err != nil {
@@ -470,7 +471,7 @@ func LoadClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName, alpn string)
 		ServerName:       serverName,
 		NextProtos:       []string{alpn},
 	}
-	if alpn == ControlALPN {
+	if alpn == ControlALPN || alpn == ClusterALPN {
 		cfg.VerifyPeerCertificate = func(_ [][]byte, verifiedChains [][]*x509.Certificate) error {
 			if len(verifiedChains) == 0 || len(verifiedChains[0]) == 0 || !IsControllerCert(verifiedChains[0][0]) {
 				return errors.New("pki: peer certificate is not a controller certificate")
