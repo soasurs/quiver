@@ -36,6 +36,7 @@ const state = {
 
 const dom = {
   ctrlMeta: document.getElementById("ctrl-meta"),
+  haBadge: document.getElementById("ha-badge"),
   liveBadge: document.getElementById("live-badge"),
   liveLabel: document.getElementById("live-label"),
   pollSelect: document.getElementById("poll-interval"),
@@ -203,12 +204,39 @@ function renderAll() {
   renderActiveTab();
 }
 
+function isStandbyController() {
+  const ha = state.topology?.ha;
+  return Boolean(ha?.enabled && ha.role === "standby");
+}
+
+function standbyDrainTooltip() {
+  const leader = state.topology?.ha?.leader_id || "—";
+  return t("drain.standbyTip", { leader });
+}
+
 function renderHeaderAndKPIs() {
   const topo = state.topology;
   const ver = topo.controller_version || "dev";
   const commit = topo.controller_commit && topo.controller_commit !== "none" ? ` (${topo.controller_commit})` : "";
   const up = formatUptime(topo.controller_started_at);
   dom.ctrlMeta.textContent = t("brand.meta", { ver, commit, uptime: up });
+
+  const ha = topo.ha;
+  if (ha?.enabled) {
+    const isLeader = ha.role === "leader";
+    dom.haBadge.className = `ha-badge ${isLeader ? "leader" : "standby"}`;
+    dom.haBadge.textContent = t(isLeader ? "ha.leader" : "ha.standby");
+    dom.haBadge.title = t("ha.badgeTip", {
+      id: ha.id || "—",
+      role: ha.role,
+      term: ha.term || 0,
+      leader: ha.leader_id || "—",
+    });
+  } else {
+    dom.haBadge.className = "ha-badge hidden";
+    dom.haBadge.textContent = "";
+    dom.haBadge.title = "";
+  }
 
   const nodes = topo.nodes || [];
   const onlineCount = state.onlineSet.size;
@@ -343,6 +371,35 @@ function renderInspector() {
 function renderClusterInspector() {
   const topo = state.topology;
 
+  const ha = topo.ha;
+  if (ha?.enabled) {
+    const roleLabel = t(ha.role === "leader" ? "ha.leader" : "ha.standby");
+    dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("ha.section", { role: roleLabel, term: ha.term || 0 }) }));
+    dom.inspectorBody.appendChild(el("div", {
+      class: "mono muted",
+      text: t("ha.quorumMeta", {
+        id: ha.id || "—",
+        prio: ha.priority ?? 0,
+        quorum: ha.quorum || 0,
+        leader: ha.leader_id || "—",
+      }),
+    }));
+    const haList = el("div", { class: "ha-list" });
+    haList.appendChild(el("div", { class: "ha-row" },
+      el("span", { class: "mono", text: `${ha.id || "—"} (${t("ha.self")})` }),
+      el("span", null, pill(roleLabel, ha.role === "leader" ? "ok" : "warn")),
+    ));
+    for (const p of ha.peers || []) {
+      const peerLabel = p.id === ha.leader_id ? t("ha.leader") : t(p.healthy ? "ha.healthy" : "ha.unreachable");
+      const peerTone = !p.healthy ? "bad" : (p.id === ha.leader_id ? "ok" : "accent");
+      haList.appendChild(el("div", { class: "ha-row" },
+        el("span", { class: "mono", text: `${p.id} · p${p.priority ?? 0}` }),
+        el("span", null, pill(peerLabel, peerTone)),
+      ));
+    }
+    dom.inspectorBody.appendChild(haList);
+  }
+
   // 1h cluster throughput chart
   const chartBox = el("div", { class: "chart-box" });
   chartBox.appendChild(el("div", { class: "chart-toolbar" },
@@ -463,12 +520,16 @@ function renderNodeInspector(n) {
 
   // Drain / Undrain action
   const actions = el("div", { class: "action-bar" });
-  actions.appendChild(el("button", {
+  const standby = isStandbyController();
+  const btn = el("button", {
     type: "button",
     class: n.drain ? "btn btn-ok" : "btn btn-warn",
     text: n.drain ? t("btn.undrainNode") : t("btn.drainNode"),
+    title: standby ? standbyDrainTooltip() : "",
     onClick: () => openDrainModal(n, !n.drain),
-  }));
+  });
+  if (standby) btn.disabled = true;
+  actions.appendChild(btn);
   dom.inspectorBody.appendChild(actions);
 }
 
@@ -833,15 +894,19 @@ function renderNodesTable() {
     tr.appendChild(el("td", { class: "mono muted", text: meta?.version || "—" }));
     tr.appendChild(el("td", { class: "mono muted", text: [n.endpoint, n.endpoint_v6].filter(Boolean).join(" / ") || "—" }));
     tr.appendChild(el("td", { class: "mono muted", text: (n.prefixes || []).join(", ") || "—" }));
-    tr.appendChild(el("td", null, el("button", {
+    const standby = isStandbyController();
+    const actBtn = el("button", {
       type: "button",
       class: `btn btn-sm ${n.drain ? "btn-ok" : "btn-warn"}`,
       text: n.drain ? t("btn.undrain") : t("btn.drain"),
+      title: standby ? standbyDrainTooltip() : "",
       onClick: (ev) => {
         ev.stopPropagation();
         openDrainModal(n, !n.drain);
       },
-    })));
+    });
+    if (standby) actBtn.disabled = true;
+    tr.appendChild(el("td", null, actBtn));
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);

@@ -42,6 +42,7 @@ type Config struct {
 	KeyPath        string           `json:"key_path"`
 	RevokedSerials []string         `json:"revoked_serials,omitempty"`
 	WarmupSec      int              `json:"warmup_sec,omitzero"`
+	HA             HAConfig         `json:"ha,omitzero"`
 	Policy         PolicyConfig     `json:"policy"`
 	Nodes          []pce.NodeSpec   `json:"nodes"`
 	AllowedLinks   []pce.LinkSpec   `json:"allowed_links"`
@@ -99,6 +100,7 @@ type ServerOptions struct {
 	KeyPEM         []byte
 	RevokedSerials []string
 	Warmup         time.Duration
+	HA             HAConfig
 	Policy         pce.Policy
 	Nodes          []pce.NodeSpec
 	AllowedLinks   []pce.LinkSpec
@@ -240,6 +242,7 @@ type Server struct {
 	opts      ServerOptions
 	logger    *slog.Logger
 	engine    *pce.Engine
+	ha        *haManager
 	tlsStore  *pki.DynamicServerTLS
 	listener  *quic.Listener
 	udpConn   *net.UDPConn
@@ -260,6 +263,9 @@ type Server struct {
 	history    *metricsHistory
 
 	mu          sync.RWMutex
+	caPEM       []byte
+	certPEM     []byte
+	keyPEM      []byte
 	revoked     map[string]struct{}
 	revokedList []string
 	sessions    map[uint8]*agentSession
@@ -286,7 +292,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		revokedList = slices.Sorted(maps.Keys(revokedSet))
 	}
 
-	tlsStore, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN)
+	tlsStore, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN, pki.ClusterALPN)
 	if err != nil {
 		return nil, fmt.Errorf("controller: server TLS: %w", err)
 	}
@@ -341,6 +347,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		recompute:   make(chan struct{}, 1),
 		peerSyncCh:  make(chan struct{}, 1),
 		history:     newMetricsHistory(historyMaxPoints),
+		caPEM:       slices.Clone(opts.CAPEM),
+		certPEM:     slices.Clone(opts.CertPEM),
+		keyPEM:      slices.Clone(opts.KeyPEM),
 		revoked:     revokedSet,
 		revokedList: revokedList,
 		sessions:    make(map[uint8]*agentSession),
@@ -350,6 +359,27 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	tok := opts.HTTPAuthToken
 	s.authToken.Store(&tok)
 	s.epoch.Store(uint64(time.Now().UnixMilli()))
+
+	ha, err := newHAManager(opts.HA, haHooks{
+		getTLS: func() (caPEM, certPEM, keyPEM []byte) {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return s.caPEM, s.certPEM, s.keyPEM
+		},
+		isRevoked:    s.isSerialRevoked,
+		epoch:        s.epoch.Load,
+		manualDrains: s.engine.SnapshotManualDrains,
+		onRoleChange: s.handleHARoleChange,
+		onHeartbeat:  s.handleHAHeartbeat,
+	}, logger)
+	if err != nil {
+		_ = ln.Close()
+		_ = tr.Close()
+		_ = udpConn.Close()
+		cancel()
+		return nil, err
+	}
+	s.ha = ha
 
 	if opts.HTTPAddr != "" {
 		var httpLn net.Listener
@@ -403,8 +433,9 @@ func (s *Server) Epoch() uint64 {
 	return s.epoch.Load()
 }
 
-// Start launches the QUIC accept loop, PCE loop, and optional HTTP API.
+// Start launches the QUIC accept loop, PCE loop, HA loop, and optional HTTP API.
 func (s *Server) Start() {
+	s.ha.start()
 	s.wg.Go(s.acceptLoop)
 	s.wg.Go(s.pceLoop)
 	if s.httpSrv != nil && s.httpLn != nil {
@@ -418,6 +449,8 @@ func (s *Server) Start() {
 
 // Close gracefully stops the controller and all agent sessions.
 func (s *Server) Close() error {
+	s.ha.stepDown("shutdown")
+	s.ha.close()
 	s.cancel()
 	if s.httpSrv != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -438,6 +471,49 @@ func (s *Server) Close() error {
 	_ = s.udpConn.Close()
 	s.wg.Wait()
 	return nil
+}
+
+// IsLeader reports whether this controller is currently the active leader (always true in standalone mode).
+func (s *Server) IsLeader() bool {
+	return s.ha.isLeader()
+}
+
+// HASnapshot returns the current HA role and peer health summary.
+func (s *Server) HASnapshot() HASnapshot {
+	return s.ha.snapshot()
+}
+
+func (s *Server) handleHARoleChange(isLeader bool, leaderID string, term uint64) {
+	if isLeader {
+		// Ensure epoch monotonically advances beyond anything observed while standby.
+		if nowMs := uint64(time.Now().UnixMilli()); nowMs > s.epoch.Load() {
+			s.epoch.Store(nowMs)
+		} else {
+			s.epoch.Add(1)
+		}
+		s.mu.Lock()
+		clear(s.lastPeers)
+		clear(s.lastFIB)
+		s.mu.Unlock()
+		s.triggerPeerSync()
+		s.triggerRecompute()
+		s.logger.Info("HA promoted to leader, scheduling full peer sync and FIB push", "leader_id", leaderID, "term", term)
+	}
+}
+
+func (s *Server) handleHAHeartbeat(epoch uint64, manualDrains map[uint8]string) {
+	for {
+		cur := s.epoch.Load()
+		if epoch <= cur {
+			break
+		}
+		if s.epoch.CompareAndSwap(cur, epoch) {
+			break
+		}
+	}
+	if s.engine.SyncManualDrains(manualDrains, time.Now()) {
+		s.triggerRecompute()
+	}
 }
 
 // SetReloadFunc registers the callback used by POST /api/reload to re-read disk config.
@@ -478,7 +554,7 @@ func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
 		if len(opts.CAPEM) == 0 || len(opts.CertPEM) == 0 || len(opts.KeyPEM) == 0 {
 			return ReloadResult{}, errors.New("controller: reload TLS requires CA, cert, and key PEMs together")
 		}
-		if _, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN); err != nil {
+		if _, err := pki.NewDynamicServerTLS(opts.CAPEM, opts.CertPEM, opts.KeyPEM, pki.ControlALPN, pki.ClusterALPN); err != nil {
 			return ReloadResult{}, fmt.Errorf("controller: reload TLS: %w", err)
 		}
 	}
@@ -511,6 +587,11 @@ func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
 	var revokedIDs []uint8
 
 	s.mu.Lock()
+	if updateTLS {
+		s.caPEM = slices.Clone(opts.CAPEM)
+		s.certPEM = slices.Clone(opts.CertPEM)
+		s.keyPEM = slices.Clone(opts.KeyPEM)
+	}
 	crlChanged := !slices.Equal(s.revokedList, revokedList)
 	s.revoked = revokedSet
 	s.revokedList = revokedList
@@ -616,6 +697,10 @@ func (s *Server) acceptLoop() {
 			continue
 		}
 		s.wg.Go(func() {
+			if conn.ConnectionState().TLS.NegotiatedProtocol == pki.ClusterALPN {
+				s.ha.handleClusterConn(conn)
+				return
+			}
 			s.handleConn(conn)
 		})
 	}
@@ -684,13 +769,21 @@ func (s *Server) handleConn(conn *quic.Conn) {
 
 	// Send MsgRegisterResp BEFORE publishing sess into s.sessions so no concurrent
 	// PeerSync or FibPush can ever overtake MsgRegisterResp on the control stream.
-	peers := s.engine.PeersFor(reg.NodeID)
-	encPeers, _ := json.Marshal(peers)
+	isLeader, leaderID, term := s.ha.leadership()
+	var peers []control.PeerInfo
+	var encPeers []byte
+	if isLeader {
+		peers = s.engine.PeersFor(reg.NodeID)
+		encPeers, _ = json.Marshal(peers)
+	}
 	if err := sess.sendDirect(control.MsgRegisterResp, control.RegisterResp{
 		Accepted:       true,
 		Peers:          peers,
 		Epoch:          s.epoch.Load(),
 		RevokedSerials: s.currentRevokedList(),
+		IsLeader:       isLeader,
+		LeaderID:       leaderID,
+		Term:           term,
 	}); err != nil {
 		sess.cancel()
 		_ = conn.CloseWithError(0, "register resp failed")
@@ -776,6 +869,9 @@ func (s *Server) removeSession(sess *agentSession) {
 }
 
 func (s *Server) syncChangedPeers() {
+	if !s.ha.isLeader() {
+		return
+	}
 	s.mu.RLock()
 	active := make([]*agentSession, 0, len(s.sessions))
 	for _, sess := range s.sessions {
@@ -892,6 +988,12 @@ func (s *Server) runRecompute() {
 		)
 	}
 
+	// Standby controllers run PCE locally for dashboard visibility only;
+	// they never advance the global epoch or push FIB/PeerSync to agents.
+	if !s.ha.isLeader() {
+		return
+	}
+
 	s.mu.RLock()
 	type fibCandidate struct {
 		sess    *agentSession
@@ -995,6 +1097,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"ok":               true,
 			"epoch":            s.epoch.Load(),
 			"connected_agents": connected,
+			"ha":               s.ha.snapshot(),
 		})
 	})
 
@@ -1046,6 +1149,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"controller_commit":     version.Commit,
 			"controller_started_at": s.startedAt,
 			"epoch":                 s.epoch.Load(),
+			"ha":                    s.ha.snapshot(),
 			"online_nodes":          uint8sToInts(onlineIDs),
 			"auto_drained_nodes":    uint8sToInts(s.engine.SnapshotAutoDrained()),
 			"suspected_nodes":       uint8sToInts(s.engine.SnapshotSuspected(now)),
@@ -1125,6 +1229,14 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 	}))
 
 	mux.HandleFunc("POST /api/nodes/{id}/drain", s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		isLeader, leaderID, _ := s.ha.leadership()
+		if !isLeader {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "controller is standby",
+				"leader_id": leaderID,
+			})
+			return
+		}
 		idVal, err := strconv.ParseUint(r.PathValue("id"), 10, 8)
 		if err != nil || idVal == 0 || idVal == 255 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid node id"})
@@ -1147,6 +1259,19 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 			"ok":      true,
 			"node_id": idVal,
 			"drain":   req.Drain,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/ha/stepdown", s.requireAuth(func(w http.ResponseWriter, _ *http.Request) {
+		if !s.ha.enabled() {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ha is not enabled"})
+			return
+		}
+		stepped := s.ha.stepDown("api request")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"stepped_down": stepped,
+			"ha":           s.ha.snapshot(),
 		})
 	}))
 
@@ -1240,6 +1365,7 @@ func (c Config) ToServerOptions(caPEM, certPEM, keyPEM []byte, logger *slog.Logg
 		KeyPEM:         keyPEM,
 		RevokedSerials: c.RevokedSerials,
 		Warmup:         warmup,
+		HA:             c.HA,
 		Policy:         c.Policy.toPCE(),
 		Nodes:          c.Nodes,
 		AllowedLinks:   c.AllowedLinks,

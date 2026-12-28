@@ -61,8 +61,14 @@ func main() {
 		"listen", ag.LocalDataAddr().String(),
 		"tun_enabled", cfg.TUN.Enabled,
 	}
-	if relayAddr := ag.LocalControlRelayAddr(); relayAddr != nil {
-		attrs = append(attrs, "control_relay", relayAddr.String())
+	if relayAddrs := ag.LocalControlRelayAddrs(); len(relayAddrs) == 1 {
+		attrs = append(attrs, "control_relay", relayAddrs[0].String())
+	} else if len(relayAddrs) > 1 {
+		strs := make([]string, len(relayAddrs))
+		for i, addr := range relayAddrs {
+			strs[i] = addr.String()
+		}
+		attrs = append(attrs, "control_relays", strs)
 	}
 	if len(cfg.PortForwards) > 0 {
 		attrs = append(attrs, "port_forwards", len(cfg.PortForwards))

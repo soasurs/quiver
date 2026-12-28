@@ -92,7 +92,8 @@ func main() {
 	srv.SetReloadFunc(reloadFromDisk)
 
 	srv.Start()
-	logger.Info("quiver-ctrl started", "version", version.Version, "quic", srv.ListenAddr().String(), "http", srv.HTTPAddr())
+	haSnap := srv.HASnapshot()
+	logger.Info("quiver-ctrl started", "version", version.Version, "quic", srv.ListenAddr().String(), "http", srv.HTTPAddr(), "ha_role", haSnap.Role, "ha_id", haSnap.ID)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)

@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json/v2"
+	"net"
 	"net/http"
 	"net/netip"
 	"path/filepath"
@@ -462,5 +463,157 @@ func TestAgentHotReloadIdentityAndCRL(t *testing.T) {
 	}
 	if ag1.pool.IsPeerUp(2) {
 		t.Fatal("expected node 2 session torn down after CRL reload")
+	}
+}
+
+func TestAgentMultiControllerRelays(t *testing.T) {
+	caPEM, caKeyPEM, err := pki.GenerateCA("Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	ctrlCert, ctrlKey, err := pki.IssueControllerCert(caPEM, caKeyPEM, nil, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueControllerCert: %v", err)
+	}
+	c1, k1, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "ov-1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 1: %v", err)
+	}
+	c101, k101, err := pki.IssueNodeCert(caPEM, caKeyPEM, 101, "relay-1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 101: %v", err)
+	}
+
+	nodes := []pce.NodeSpec{
+		{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444"},
+		{NodeID: 101, Name: "relay-1", Role: control.RoleRelay},
+	}
+	reserveAddr := func() string {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("reserveAddr: %v", err)
+		}
+		addr := conn.LocalAddr().String()
+		_ = conn.Close()
+		return addr
+	}
+	addrA := reserveAddr()
+	addrB := reserveAddr()
+
+	// Two-controller HA pair (quorum=2, both healthy) behind independent relay ports.
+	sA, err := controller.NewServer(controller.ServerOptions{
+		ListenAddr: addrA,
+		HTTPAddr:   "127.0.0.1:0",
+		CAPEM:      caPEM,
+		CertPEM:    ctrlCert,
+		KeyPEM:     ctrlKey,
+		Warmup:     0,
+		HA: controller.HAConfig{
+			Enabled:     true,
+			ID:          "ctrl-a",
+			Priority:    100,
+			LeaseMs:     800,
+			HeartbeatMs: 150,
+			Peers:       []controller.HAPeerConfig{{ID: "ctrl-b", Addr: addrB, Priority: 80}},
+		},
+		Nodes: nodes,
+	})
+	if err != nil {
+		t.Fatalf("NewServer A: %v", err)
+	}
+	sB, err := controller.NewServer(controller.ServerOptions{
+		ListenAddr: addrB,
+		HTTPAddr:   "127.0.0.1:0",
+		CAPEM:      caPEM,
+		CertPEM:    ctrlCert,
+		KeyPEM:     ctrlKey,
+		Warmup:     0,
+		HA: controller.HAConfig{
+			Enabled:     true,
+			ID:          "ctrl-b",
+			Priority:    80,
+			LeaseMs:     800,
+			HeartbeatMs: 150,
+			Peers:       []controller.HAPeerConfig{{ID: "ctrl-a", Addr: addrA, Priority: 100}},
+		},
+		Nodes: nodes,
+	})
+	if err != nil {
+		_ = sA.Close()
+		t.Fatalf("NewServer B: %v", err)
+	}
+	sA.Start()
+	defer sA.Close()
+	sB.Start()
+	defer sB.Close()
+
+	// Start relay with two control_relays forwarding to ctrl-a and ctrl-b independently.
+	agRelay, err := New(Options{
+		Config: Config{
+			NodeID:     101,
+			Name:       "relay-1",
+			Role:       control.RoleRelay,
+			ListenAddr: "127.0.0.1:0",
+			ControlRelays: []ControlRelayConfig{
+				{Enabled: true, ListenAddr: "127.0.0.1:0", TargetAddr: addrA},
+				{Enabled: true, ListenAddr: "127.0.0.1:0", TargetAddr: addrB},
+			},
+			Controllers: []ControllerGroup{
+				{Name: "ctrl-a", Addrs: []string{addrA}},
+				{Name: "ctrl-b", Addrs: []string{addrB}},
+			},
+		},
+		CAPEM:   caPEM,
+		CertPEM: c101,
+		KeyPEM:  k101,
+	})
+	if err != nil {
+		t.Fatalf("New relay: %v", err)
+	}
+	agRelay.Start()
+	defer agRelay.Close()
+
+	relayAddrs := agRelay.LocalControlRelayAddrs()
+	if len(relayAddrs) != 2 {
+		t.Fatalf("expected 2 control relays, got %d", len(relayAddrs))
+	}
+
+	// Edge node connects to both controllers concurrently via the relay's two relay ports.
+	agEdge, err := New(Options{
+		Config: Config{
+			NodeID:     1,
+			Name:       "ov-1",
+			Role:       control.RoleOversea,
+			ListenAddr: "127.0.0.1:0",
+			Controllers: []ControllerGroup{
+				{Name: "via-relay-a", Addrs: []string{relayAddrs[0].String()}},
+				{Name: "via-relay-b", Addrs: []string{relayAddrs[1].String()}},
+			},
+		},
+		CAPEM:   caPEM,
+		CertPEM: c1,
+		KeyPEM:  k1,
+	})
+	if err != nil {
+		t.Fatalf("New edge: %v", err)
+	}
+	agEdge.Start()
+	defer agEdge.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		agEdge.ctrlMu.RLock()
+		cnt := len(agEdge.ctrlSessions)
+		agEdge.ctrlMu.RUnlock()
+		if cnt == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	agEdge.ctrlMu.RLock()
+	cnt := len(agEdge.ctrlSessions)
+	agEdge.ctrlMu.RUnlock()
+	if cnt != 2 {
+		t.Fatalf("expected edge connected to 2 controllers concurrently, got %d", cnt)
 	}
 }

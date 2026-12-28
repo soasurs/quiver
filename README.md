@@ -9,7 +9,7 @@ Quiver is designed for multi-region networks that need explicit hop-by-hop routi
 - **Post-Quantum Security** — `ML-DSA-65` (FIPS 204) root CA and node identity certificates bound via SPIFFE URI SANs; `P-384 ECDH + ML-KEM-1024` (FIPS 203) hybrid key exchange on the data plane; `SecP384r1MLKEM1024` TLS 1.3 mTLS on the control plane; directional `AES-256-GCM` with 2048-bit anti-replay windows, seamless `50 min` / $2^{31}$-packet rekeying, ephemeral secret zeroization, and real-time `revoked_serials` push.
 - **High-Throughput Linux Data Plane** — Outer UDP `UDP_SEGMENT` scatter-gather GSO and `UDP_GRO` zero-copy RX, `IFF_VNET_HDR` TUN offload (`TSO4`/`TSO6`/`USO4`/`USO6` plus pure-Go software TCP & `UDP_L4` GRO), 64-bit native-endian checksums, zero-allocation batch hot path, and zero-TUN in-place relay forwarding.
 - **Intelligent SR-TE & Dual-Stack Routing** — Centralized flat-array hop-DP PCE (`MaxHops=4`) computing symmetric primary paths and node-disjoint backups using latency, tail latency (P95−P50), jitter, loss, quota, and link load. Supports strict 4-tier `standby` precedence, per-pair `via`/`avoid` policies (`prefer`/`strict`), parallel IPv4/IPv6 sessions with hysteresis-based `active_family` selection, graceful shutdown auto-drain (`<100ms` planned cutover), multi-neighbor suspected-down node correlation, and Fail-Static local Fast Reroute (`~1.75–2.0s` default at `250ms` probes).
-- **Practical Operations & Defense-in-Depth** — Explicit asymmetric dial directions (`allowed_links`), transparent end-to-end encrypted UDP `control_relay` for reaching controllers behind NAT/asymmetric relays, built-in TCP (`splice`) / UDP (`recvmmsg`/`sendmmsg`, LRU-capped) port forwarding, per-IP handshake rate limiting and bounded reassembly, strict controller authorization, Bearer-token / `unix://` API auth, and least-privilege systemd units.
+- **Practical Operations & Defense-in-Depth** — Explicit asymmetric dial directions (`allowed_links`), transparent end-to-end encrypted UDP `control_relay` / `control_relays`, **3-controller quorum HA** over multiplexed `:9443/udp` (`quiver-ha-v1` ALPN), **zero-downtime hot reload** (`SIGHUP` / `POST /api/reload`), built-in TCP (`splice`) / UDP (`recvmmsg`/`sendmmsg`, LRU-capped) port forwarding, per-IP handshake rate limiting and bounded reassembly, strict controller authorization, Bearer-token / `unix://` API auth, and least-privilege systemd units.
 
 ## Architecture
 
@@ -125,6 +125,7 @@ quiverctl topology --api http://127.0.0.1:9090
 quiverctl events   --api http://127.0.0.1:9090
 quiverctl drain    --api http://127.0.0.1:9090 --id 101 --reason "maintenance"
 quiverctl undrain  --api http://127.0.0.1:9090 --id 101
+quiverctl reload   --api http://127.0.0.1:9090
 
 # Print canonical hex serial of a certificate for revocation
 quiverctl pki serial --cert ./pki/relay-1.pem

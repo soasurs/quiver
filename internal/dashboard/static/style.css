@@ -157,6 +157,47 @@ html, body {
 .live-badge.err .live-dot { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
 .live-badge.err { color: var(--bad); }
 
+.ha-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-family: var(--mono);
+}
+.ha-badge.leader {
+  color: var(--ok);
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+.ha-badge.standby {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.ha-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ha-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+}
+
 /* Controls */
 .btn {
   appearance: none;
@@ -171,6 +212,8 @@ html, body {
   transition: background 0.15s, border-color 0.15s;
 }
 .btn:hover { background: var(--surface-hover); border-color: var(--accent); }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; }
+.btn:disabled:hover { background: var(--surface-2); border-color: var(--border-strong); }
 .btn-sm { padding: 4px 9px; font-size: 11.5px; }
 .btn-ghost { background: transparent; border-color: var(--border); }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: #05131f; font-weight: 600; }
