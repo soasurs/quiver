@@ -127,7 +127,7 @@ Some cloud VPC gateways advertise `eth0` MTU `1500` while silently clamping or f
   - No additional firewall ports are required — peer traffic shares `:9443/udp` via `quiver-ha-v1` ALPN.
   - Enable `ha` in `/etc/quiver/controller.json` on all three controllers with unique `id`, descending `priority` (e.g., `100`, `80`, `60`), and mutual `peers` lists.
   - Ensure each controller host has `controller.pem` (carrying `DNS:controller.quiver.internal` and `URI:spiffe://quiver/controller`), `controller.key` (`0600` owned by `quiver-ctrl`), and the `0751` `/etc/quiver` cross-user layout above.
-  - Configure `control_relays` on relay nodes (one port per controller) and `controllers` groups on domestic edges so every edge maintains concurrent sessions across independent relay paths.
+  - Configure `control_relays` on relay nodes (one port per controller) and `controllers` on domestic edges (one group per **controller instance**, with `addrs` listing redundant paths — primary relay, backup relay, or direct — to that same controller) so every edge maintains concurrent sessions to all controllers simultaneously.
   - Trigger a controlled leadership handoff before maintenance with `POST /api/ha/stepdown` (authenticated).
 - **Rolling upgrades**: Drain or restart in waves so backup/standby paths carry traffic:
   1. Optional: `quiverctl drain --id <node> --reason "upgrade"`

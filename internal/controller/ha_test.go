@@ -305,3 +305,89 @@ func TestHAClusterALPNRejectsNodeCert(t *testing.T) {
 		t.Fatal("expected node cert on ClusterALPN to be rejected")
 	}
 }
+
+func TestHALeaderDisruptionGuardAndStandbyColdStart(t *testing.T) {
+	servers, _, caPEM, caKeyPEM, _, _ := startHACluster(t, 800, 150)
+	leader := waitForSingleLeader(t, servers[:], 4*time.Second)
+
+	// (a) Active leader holding quorum must reject a rogue higher-term HAVoteReq without stepping down.
+	origTerm := leader.HASnapshot().Term
+	voteResp := leader.ha.handleVoteReq(control.HAVoteReq{
+		Term:        origTerm + 5,
+		CandidateID: "rogue",
+		Priority:    999,
+	})
+	if voteResp.Granted || voteResp.Reason != "active leader quorum" {
+		t.Fatalf("expected active leader to reject rogue vote, got %+v", voteResp)
+	}
+	if !leader.IsLeader() || leader.HASnapshot().Term != origTerm {
+		t.Fatalf("rogue vote disrupted active leader: isLeader=%v term=%d (want %d)", leader.IsLeader(), leader.HASnapshot().Term, origTerm)
+	}
+
+	// (b) Cold-start HA standby with empty leaderID must send ha_role="standby", is_leader=false, and omit Peers.
+	soloAddr := reserveUDPAddr(t)
+	peerAddr := reserveUDPAddr(t)
+	sbSrv, err := NewServer(ServerOptions{
+		ListenAddr: soloAddr,
+		CAPEM:      caPEM,
+		CertPEM:    servers[0].opts.CertPEM,
+		KeyPEM:     servers[0].opts.KeyPEM,
+		Warmup:     0,
+		HA: HAConfig{
+			Enabled:     true,
+			ID:          "ctrl-cold",
+			Priority:    50,
+			LeaseMs:     6000,
+			HeartbeatMs: 1500,
+			Peers: []HAPeerConfig{
+				{ID: "ctrl-unreachable-1", Addr: peerAddr, Priority: 100},
+				{ID: "ctrl-unreachable-2", Addr: reserveUDPAddr(t), Priority: 80},
+			},
+		},
+		Nodes: []pce.NodeSpec{
+			{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444"},
+			{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444"},
+		},
+		AllowedLinks: []pce.LinkSpec{{Dialer: 1, Listener: 2}},
+	})
+	if err != nil {
+		t.Fatalf("NewServer cold standby: %v", err)
+	}
+	sbSrv.Start()
+	defer sbSrv.Close()
+
+	c1, k1, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "ov-1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert: %v", err)
+	}
+	tlsCfg, err := pki.LoadClientTLSConfig(caPEM, c1, k1, pki.ControllerDNSName, pki.ControlALPN)
+	if err != nil {
+		t.Fatalf("LoadClientTLSConfig: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, sbSrv.ListenAddr().String(), tlsCfg, &quic.Config{})
+	if err != nil {
+		t.Fatalf("DialAddr cold standby: %v", err)
+	}
+	defer conn.CloseWithError(0, "done")
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+	defer stream.Close()
+	if err := control.WriteMessage(stream, control.MsgRegister, control.RegisterReq{NodeID: 1, Name: "ov-1", Role: control.RoleOversea}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	env, err := control.ReadEnvelope(stream)
+	if err != nil || env.Type != control.MsgRegisterResp {
+		t.Fatalf("register_resp: env=%+v err=%v", env, err)
+	}
+	regResp, err := control.DecodePayload[control.RegisterResp](env)
+	if err != nil || !regResp.Accepted {
+		t.Fatalf("register rejected: %+v err=%v", regResp, err)
+	}
+	if regResp.IsLeader || regResp.HARole != HARoleStandby || regResp.LeaderID != "" || len(regResp.Peers) != 0 {
+		t.Fatalf("expected cold-start standby RegisterResp (ha_role=standby, is_leader=false, leader_id=\"\", no peers), got %+v", regResp)
+	}
+}

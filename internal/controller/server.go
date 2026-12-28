@@ -769,7 +769,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 
 	// Send MsgRegisterResp BEFORE publishing sess into s.sessions so no concurrent
 	// PeerSync or FibPush can ever overtake MsgRegisterResp on the control stream.
-	isLeader, leaderID, term := s.ha.leadership()
+	haRole, isLeader, leaderID, term := s.ha.leadership()
 	var peers []control.PeerInfo
 	var encPeers []byte
 	if isLeader {
@@ -781,6 +781,7 @@ func (s *Server) handleConn(conn *quic.Conn) {
 		Peers:          peers,
 		Epoch:          s.epoch.Load(),
 		RevokedSerials: s.currentRevokedList(),
+		HARole:         haRole,
 		IsLeader:       isLeader,
 		LeaderID:       leaderID,
 		Term:           term,
@@ -1229,7 +1230,7 @@ func (s *Server) buildHTTPMux() *http.ServeMux {
 	}))
 
 	mux.HandleFunc("POST /api/nodes/{id}/drain", s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		isLeader, leaderID, _ := s.ha.leadership()
+		_, isLeader, leaderID, _ := s.ha.leadership()
 		if !isLeader {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "controller is standby",

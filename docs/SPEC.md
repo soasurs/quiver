@@ -143,7 +143,7 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
 | `type` | Direction | Trigger | Purpose |
 | :--- | :---: | :--- | :--- |
 | `register` | Agent → Ctrl | Connect/reconnect | Report `node_id`, `name`, `role`, `endpoint`, `prefixes[]`, `version` |
-| `register_resp` | Ctrl → Agent | Response | Acceptance, initial `peers[]` (omitted on standby), current `epoch`, `revoked_serials[]`, `is_leader`, `leader_id`, `term` |
+| `register_resp` | Ctrl → Agent | Response | Acceptance, initial `peers[]` (omitted on standby), current `epoch`, `revoked_serials[]`, `ha_role`, `is_leader`, `leader_id`, `term` |
 | `peer_sync` | Ctrl → Agent | Topology/family/CRL change | Debounced diff `peers[]` (`endpoint_v6`, `active_family`, `dial`) + `revoked_serials[]` |
 | `link_report` | Agent → Ctrl | Every `5s` + link flip | Per-peer per-family metrics (`family`, `up`, `rtt_p50_ms`, `rtt_p95_ms`, `jitter_ms`, `loss_pct`, `tx_bps`, `rx_bps`) |
 | `fib_push` | Ctrl → Agent | PCE route change | Monotonic `epoch` + complete prefix entries (`primary_path`, `backup_path`) |
@@ -163,7 +163,7 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
 - **Quorum:** `(1 + len(peers)) / 2 + 1`. Leaders step down automatically if quorum heartbeats lapse beyond `lease_ms` (`6000ms` default), preventing split-brain.
 - **Priority Election & Disruption Guard:** Higher `priority` values wait a shorter election offset after lease expiry so preferred controllers win healthy elections. Voters refuse vote requests while an active leader lease is valid.
 - **Hot Standbys:** Standbys accept agent connections, maintain warm link/PCE state for dashboard visibility, and receive replicated `manual_drains` and monotonic `epoch` values via heartbeats, but never advance the global epoch or emit `peer_sync`/`fib_push` until promoted.
-- **Multi-Controller Agents:** Agents accept `controllers` (list of independent endpoint groups, e.g., primary/backup relays) and `control_relays` (multiple transparent UDP relay listeners), connecting concurrently to all groups while fanning out urgent link notifications and graceful-shutdown drains.
+- **Multi-Controller Agents:** Agents accept `controllers` (one entry per **controller instance**, where `addrs` lists redundant paths such as primary relay, backup relay, or direct access to reach that same controller) and `control_relays` (multiple transparent UDP relay listeners), connecting concurrently to all controllers simultaneously while fanning out urgent link notifications and graceful-shutdown drains.
 
 ---
 

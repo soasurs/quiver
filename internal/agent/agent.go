@@ -660,7 +660,15 @@ func (a *Agent) runControlSession(groupIdx int, groupName, groupDNS, ctrlAddr st
 	if err != nil {
 		return err
 	}
-	udpConn, err := transport.ListenUDP("0.0.0.0:0", a.cfg.FWMark)
+	udpAddr, err := net.ResolveUDPAddr("udp", ctrlAddr)
+	if err != nil {
+		return err
+	}
+	bindAddr := "0.0.0.0:0"
+	if udpAddr.IP != nil && udpAddr.IP.To4() == nil {
+		bindAddr = "[::]:0"
+	}
+	udpConn, err := transport.ListenUDP(bindAddr, a.cfg.FWMark)
 	if err != nil {
 		return err
 	}
@@ -669,10 +677,6 @@ func (a *Agent) runControlSession(groupIdx int, groupName, groupDNS, ctrlAddr st
 	tr := &quic.Transport{Conn: udpConn}
 	defer tr.Close()
 
-	udpAddr, err := net.ResolveUDPAddr("udp", ctrlAddr)
-	if err != nil {
-		return err
-	}
 	dialCtx, dialCancel := context.WithTimeout(a.ctx, 5*time.Second)
 	conn, err := tr.Dial(dialCtx, udpAddr, tlsCfg, &quic.Config{
 		KeepAlivePeriod: 10 * time.Second,
@@ -728,7 +732,7 @@ func (a *Agent) runControlSession(groupIdx int, groupName, groupDNS, ctrlAddr st
 			a.logger.Warn("invalid revoked_serials in register_resp", "err", err)
 		}
 	}
-	isLeader := resp.IsLeader || resp.LeaderID == ""
+	isLeader := resp.IsLeader || (resp.HARole == "" && resp.LeaderID == "")
 	if isLeader {
 		a.pool.SyncPeers(resp.Peers)
 	}

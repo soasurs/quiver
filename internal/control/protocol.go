@@ -80,6 +80,7 @@ type RegisterResp struct {
 	Peers          []PeerInfo `json:"peers,omitempty"`
 	Epoch          uint64     `json:"epoch,omitzero"`
 	RevokedSerials []string   `json:"revoked_serials,omitempty"`
+	HARole         string     `json:"ha_role,omitempty"`
 	IsLeader       bool       `json:"is_leader,omitzero"`
 	LeaderID       string     `json:"leader_id,omitempty"`
 	Term           uint64     `json:"term,omitzero"`

@@ -204,13 +204,13 @@ func (h *haManager) isLeader() bool {
 	return h.role == HARoleLeader
 }
 
-func (h *haManager) leadership() (isLeader bool, leaderID string, term uint64) {
+func (h *haManager) leadership() (role string, isLeader bool, leaderID string, term uint64) {
 	if !h.cfg.Enabled {
-		return true, "", 0
+		return HARoleStandalone, true, "", 0
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.role == HARoleLeader, h.leaderID, h.term
+	return h.role, h.role == HARoleLeader, h.leaderID, h.term
 }
 
 func (h *haManager) snapshot() HASnapshot {
@@ -473,6 +473,19 @@ func (h *haManager) demote(newTerm uint64, newLeader, reason string, suppressFor
 	}
 }
 
+func (h *haManager) hasQuorumLocked(now time.Time) bool {
+	if h.quorum == 1 {
+		return true
+	}
+	acks := 1 // self
+	for _, p := range h.cfg.Peers {
+		if at := h.peerAck[p.ID]; !at.IsZero() && now.Sub(at) < h.lease {
+			acks++
+		}
+	}
+	return acks >= h.quorum
+}
+
 func (h *haManager) checkLeaderQuorum(now time.Time) {
 	if h.quorum == 1 {
 		return
@@ -482,17 +495,12 @@ func (h *haManager) checkLeaderQuorum(now time.Time) {
 		h.mu.RUnlock()
 		return
 	}
-	acks := 1 // self
-	for _, p := range h.cfg.Peers {
-		if at := h.peerAck[p.ID]; !at.IsZero() && now.Sub(at) < h.lease {
-			acks++
-		}
-	}
+	ok := h.hasQuorumLocked(now)
 	term := h.term
 	h.mu.RUnlock()
 
-	if acks < h.quorum {
-		h.demote(term, "", fmt.Sprintf("lost quorum lease (%d/%d)", acks, h.quorum), h.heartbeat)
+	if !ok {
+		h.demote(term, "", fmt.Sprintf("lost quorum lease (need %d)", h.quorum), h.heartbeat)
 	}
 }
 
@@ -578,7 +586,7 @@ func (h *haManager) stepDown(reason string) bool {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
-			_, _ = h.callPeer(ctx, peer, control.MsgHAStepDown, msg, false)
+			_, _ = h.callPeer(ctx, peer, control.MsgHAStepDown, msg, true)
 		})
 	}
 	wg.Wait()
@@ -653,6 +661,11 @@ func (h *haManager) handleClusterStream(stream *quic.Stream) {
 			return
 		}
 		h.handleStepDown(req)
+		_ = control.WriteMessage(stream, control.MsgHAHeartbeatResp, control.HAHeartbeatResp{
+			Term:   req.Term,
+			FromID: h.cfg.ID,
+			OK:     true,
+		})
 	}
 }
 
@@ -663,6 +676,11 @@ func (h *haManager) handleVoteReq(req control.HAVoteReq) control.HAVoteResp {
 
 	if req.Term < h.term {
 		resp := control.HAVoteResp{Term: h.term, VoterID: h.cfg.ID, Granted: false, Reason: "stale term"}
+		h.mu.Unlock()
+		return resp
+	}
+	if h.role == HARoleLeader && h.hasQuorumLocked(now) {
+		resp := control.HAVoteResp{Term: h.term, VoterID: h.cfg.ID, Granted: false, Reason: "active leader quorum"}
 		h.mu.Unlock()
 		return resp
 	}
