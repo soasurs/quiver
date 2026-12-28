@@ -8,6 +8,7 @@ Type=simple
 User=quiver
 Group=quiver
 ExecStart=/usr/local/bin/quiverd -config /etc/quiver/agent.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
 # Relay-only nodes (tun.enabled=false) may clear CapabilityBoundingSet/AmbientCapabilities and add PrivateDevices=yes.

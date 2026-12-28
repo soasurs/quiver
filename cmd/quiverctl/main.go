@@ -36,6 +36,8 @@ func main() {
 		runDrain(true, os.Args[2:])
 	case "undrain":
 		runDrain(false, os.Args[2:])
+	case "reload":
+		runPost("/api/reload", os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Println(version.String("quiverctl"))
 	default:
@@ -54,6 +56,7 @@ func usage() {
   quiverctl events [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
   quiverctl drain --id <node_id> [--reason <text>] [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
   quiverctl undrain --id <node_id> [--reason <text>] [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
+  quiverctl reload [--api http://127.0.0.1:9090|unix:///path] [--token <tok>]
   quiverctl version`)
 }
 
@@ -201,6 +204,28 @@ func runGet(path string, args []string) {
 	_ = fs.Parse(args)
 	client, base := makeHTTPClient(*api)
 	req, err := http.NewRequest(http.MethodGet, base+path, nil)
+	must(err)
+	if tok := resolveToken(*token); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
+	must(err)
+	defer resp.Body.Close()
+	_, err = io.Copy(os.Stdout, resp.Body)
+	must(err)
+	fmt.Println()
+	if resp.StatusCode >= 300 {
+		os.Exit(1)
+	}
+}
+
+func runPost(path string, args []string) {
+	fs := flag.NewFlagSet(path, flag.ExitOnError)
+	api := fs.String("api", "http://127.0.0.1:9090", "Controller HTTP API base URL (or unix:///path)")
+	token := fs.String("token", "", "Bearer auth token (defaults to QUIVER_API_TOKEN or /etc/quiver/controller.json)")
+	_ = fs.Parse(args)
+	client, base := makeHTTPClient(*api)
+	req, err := http.NewRequest(http.MethodPost, base+path, nil)
 	must(err)
 	if tok := resolveToken(*token); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)

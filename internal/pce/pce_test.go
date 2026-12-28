@@ -1075,6 +1075,77 @@ func TestSuspectedDeadNodeEviction(t *testing.T) {
 	}
 }
 
+func TestReloadConfigPreservesRuntimeDrain(t *testing.T) {
+	e := NewEngine(DefaultPolicy())
+	e.UpsertNode(NodeSpec{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Prefixes: []string{"10.200.2.0/24"}})
+	e.UpsertNode(NodeSpec{NodeID: 3, Name: "ov-3", Role: control.RoleOversea, Prefixes: []string{"10.200.3.0/24"}})
+	e.SetAllowedLinks([]LinkSpec{{Dialer: 1, Listener: 2}, {Dialer: 2, Listener: 3}})
+
+	now := time.Unix(10000, 0)
+	e.SetDrain(1, true, "manual maint", now)
+	e.SetAutoDrain(2, true, "graceful shutdown", now)
+	e.UpdateLinkReportAt(1, []control.LinkMetrics{{PeerID: 2, Up: true, RTTP50Ms: 5}}, now)
+	e.UpdateLinkReportAt(2, []control.LinkMetrics{{PeerID: 3, Up: true, RTTP50Ms: 5}}, now)
+
+	// Invalid reload must not mutate state.
+	if _, err := e.ReloadConfig(DefaultPolicy(), []NodeSpec{{NodeID: 1, Name: "ov-1", Role: control.RoleOversea}}, nil, []PathPolicy{
+		{SrcNode: 1, DstNode: 2, Via: []uint8{1}},
+	}, now.Add(time.Second)); err == nil {
+		t.Fatal("expected invalid path policy reload to fail")
+	}
+	if len(e.SnapshotNodes()) != 3 {
+		t.Fatalf("failed reload mutated nodes: got %d", len(e.SnapshotNodes()))
+	}
+
+	// Valid reload removes node 3 and adds node 4 while omitting Drain flags on 1 and 2.
+	removed, err := e.ReloadConfig(
+		Policy{TailWeight: 1.5, JitterWeight: 2.0, LossWeight: 60, MaxLossPct: 5, LoadWeight: 10, HysteresisRatio: 0.25, DegradeConfirm: 10 * time.Second, HoldDown: 20 * time.Second},
+		[]NodeSpec{
+			{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Prefixes: []string{"10.200.1.0/24"}},
+			{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Prefixes: []string{"10.200.2.0/24"}},
+			{NodeID: 4, Name: "ov-4", Role: control.RoleOversea, Prefixes: []string{"10.200.4.0/24"}},
+		},
+		[]LinkSpec{{Dialer: 1, Listener: 2}, {Dialer: 2, Listener: 4}},
+		[]PathPolicy{{SrcNode: 1, DstNode: 4, Via: []uint8{2}, Mode: PathPolicyStrict}},
+		now.Add(2*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if !slices.Equal(removed, []uint8{3}) {
+		t.Fatalf("expected removed=[3], got %v", removed)
+	}
+	if got := e.Policy().TailWeight; got != 1.5 {
+		t.Fatalf("expected updated tail_weight=1.5, got %v", got)
+	}
+	var d1, d2 bool
+	for _, n := range e.SnapshotNodes() {
+		if n.NodeID == 1 {
+			d1 = n.Drain
+		}
+		if n.NodeID == 2 {
+			d2 = n.Drain
+		}
+	}
+	if !d1 || !d2 {
+		t.Fatalf("expected runtime drains preserved (d1=%v, d2=%v)", d1, d2)
+	}
+	if ad := e.SnapshotAutoDrained(); !slices.Equal(ad, []uint8{2}) {
+		t.Fatalf("expected autoDrained=[2] preserved, got %v", ad)
+	}
+	for _, rep := range e.SnapshotLinks() {
+		for _, m := range rep.Links {
+			if m.PeerID == 3 || rep.NodeID == 3 {
+				t.Fatalf("expected stale link for removed node 3 pruned, got from=%d to=%d", rep.NodeID, m.PeerID)
+			}
+		}
+	}
+	if len(e.SnapshotPathPolicies()) != 1 {
+		t.Fatalf("expected 1 path policy after reload, got %d", len(e.SnapshotPathPolicies()))
+	}
+}
+
 func bytesContains(s, substr string) bool {
 	for i := 0; i+len(substr) <= len(s); i++ {
 		if s[i:i+len(substr)] == substr {

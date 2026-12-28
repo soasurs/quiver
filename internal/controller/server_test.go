@@ -482,3 +482,221 @@ func TestControllerSecurityHardening(t *testing.T) {
 	}
 	histResp.Body.Close()
 }
+
+func TestControllerHotReload(t *testing.T) {
+	caPEM, caKeyPEM, err := pki.GenerateCA("Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	ctrlCert1, ctrlKey1, err := pki.IssueControllerCert(caPEM, caKeyPEM, nil, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueControllerCert 1: %v", err)
+	}
+	ctrlCert2, ctrlKey2, err := pki.IssueControllerCert(caPEM, caKeyPEM, nil, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueControllerCert 2: %v", err)
+	}
+	c1, k1, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "n1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 1: %v", err)
+	}
+	c2, k2, err := pki.IssueNodeCert(caPEM, caKeyPEM, 2, "n2", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 2: %v", err)
+	}
+	c3, k3, err := pki.IssueNodeCert(caPEM, caKeyPEM, 3, "n3", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert 3: %v", err)
+	}
+
+	tok1 := "token-one"
+	tok2 := "token-two"
+	srv, err := NewServer(ServerOptions{
+		ListenAddr:    "127.0.0.1:0",
+		HTTPAddr:      "127.0.0.1:0",
+		HTTPAuthToken: tok1,
+		CAPEM:         caPEM,
+		CertPEM:       ctrlCert1,
+		KeyPEM:        ctrlKey1,
+		Warmup:        0,
+		Nodes: []pce.NodeSpec{
+			{NodeID: 1, Name: "n1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444"},
+			{NodeID: 2, Name: "n2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444"},
+			{NodeID: 3, Name: "n3", Role: control.RoleOversea, Endpoint: "203.0.113.3:9444"},
+		},
+		AllowedLinks: []pce.LinkSpec{
+			{Dialer: 1, Listener: 2},
+			{Dialer: 2, Listener: 3},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dialNode := func(id uint8, name string, certPEM, keyPEM []byte) (*quic.Conn, *quic.Stream, control.RegisterResp) {
+		t.Helper()
+		tlsCfg, err := pki.LoadClientTLSConfig(caPEM, certPEM, keyPEM, pki.ControllerDNSName, pki.ControlALPN)
+		if err != nil {
+			t.Fatalf("LoadClientTLSConfig node %d: %v", id, err)
+		}
+		conn, err := quic.DialAddr(ctx, srv.ListenAddr().String(), tlsCfg, &quic.Config{})
+		if err != nil {
+			t.Fatalf("DialAddr node %d: %v", id, err)
+		}
+		stream, err := conn.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("OpenStreamSync node %d: %v", id, err)
+		}
+		if err := control.WriteMessage(stream, control.MsgRegister, control.RegisterReq{NodeID: id, Name: name, Role: control.RoleOversea}); err != nil {
+			t.Fatalf("WriteMessage register node %d: %v", id, err)
+		}
+		env, err := control.ReadEnvelope(stream)
+		if err != nil || env.Type != control.MsgRegisterResp {
+			t.Fatalf("ReadEnvelope register_resp node %d: env=%+v err=%v", id, env, err)
+		}
+		resp, err := control.DecodePayload[control.RegisterResp](env)
+		if err != nil || !resp.Accepted {
+			t.Fatalf("register node %d rejected: resp=%+v err=%v", id, resp, err)
+		}
+		return conn, stream, resp
+	}
+
+	conn1, stream1, _ := dialNode(1, "n1", c1, k1)
+	defer conn1.CloseWithError(0, "done")
+	defer stream1.Close()
+
+	conn2, stream2, _ := dialNode(2, "n2", c2, k2)
+	defer conn2.CloseWithError(0, "done")
+	defer stream2.Close()
+
+	conn3, stream3, _ := dialNode(3, "n3", c3, k3)
+	defer conn3.CloseWithError(0, "done")
+	defer stream3.Close()
+
+	// Record initial controller cert serial seen by node 1.
+	serial1 := pki.FormatSerial(conn1.ConnectionState().TLS.PeerCertificates[0].SerialNumber)
+
+	// Invalid reload (bad path policy) must fail without disconnecting anyone.
+	if _, err := srv.Reload(ReloadOptions{
+		Nodes:        []pce.NodeSpec{{NodeID: 1, Name: "n1", Role: control.RoleOversea}},
+		PathPolicies: []pce.PathPolicy{{SrcNode: 1, DstNode: 2, Via: []uint8{1}}},
+	}); err == nil {
+		t.Fatal("expected invalid Reload to return error")
+	}
+
+	// Revoke node 2's cert, remove node 3, swap controller TLS cert & HTTP auth token.
+	_, leaf2, _, err := pki.LoadIdentity(caPEM, c2, k2)
+	if err != nil {
+		t.Fatalf("LoadIdentity node 2: %v", err)
+	}
+	revSerial2 := pki.FormatSerial(leaf2.SerialNumber)
+	srv.SetReloadFunc(func() (ReloadResult, error) {
+		return srv.Reload(ReloadOptions{
+			CAPEM:          caPEM,
+			CertPEM:        ctrlCert2,
+			KeyPEM:         ctrlKey2,
+			HTTPAuthToken:  &tok2,
+			RevokedSerials: []string{revSerial2},
+			Nodes: []pce.NodeSpec{
+				{NodeID: 1, Name: "n1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444"},
+				{NodeID: 2, Name: "n2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444"},
+			},
+			AllowedLinks: []pce.LinkSpec{{Dialer: 1, Listener: 2}},
+		})
+	})
+
+	baseURL := "http://" + srv.HTTPAddr().String()
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/reload", nil)
+	req.Header.Set("Authorization", "Bearer "+tok1)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/reload expected 200, got resp=%v err=%v", resp, err)
+	}
+	var res ReloadResult
+	if err := json.UnmarshalRead(resp.Body, &res); err != nil {
+		t.Fatalf("decode ReloadResult: %v", err)
+	}
+	resp.Body.Close()
+	if !res.TLSUpdated || len(res.RemovedNodes) != 1 || res.RemovedNodes[0] != 3 || len(res.RevokedSessions) != 1 || res.RevokedSessions[0] != 2 {
+		t.Fatalf("unexpected ReloadResult: %+v", res)
+	}
+
+	// Wait for node 2 (revoked) and node 3 (removed) sessions to close while node 1 stays alive.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		_, has1 := srv.sessions[1]
+		_, has2 := srv.sessions[2]
+		_, has3 := srv.sessions[3]
+		srv.mu.RUnlock()
+		if has1 && !has2 && !has3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	srv.mu.RLock()
+	_, has1 := srv.sessions[1]
+	_, has2 := srv.sessions[2]
+	_, has3 := srv.sessions[3]
+	srv.mu.RUnlock()
+	if !has1 || has2 || has3 {
+		t.Fatalf("expected sessions={1}, got has1=%v has2=%v has3=%v", has1, has2, has3)
+	}
+
+	// Old token rejected, new token accepted.
+	oldReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/topology", nil)
+	oldReq.Header.Set("Authorization", "Bearer "+tok1)
+	oldResp, err := http.DefaultClient.Do(oldReq)
+	if err != nil || oldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old token 401, got resp=%v err=%v", oldResp, err)
+	}
+	oldResp.Body.Close()
+
+	newReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/topology", nil)
+	newReq.Header.Set("Authorization", "Bearer "+tok2)
+	newResp, err := http.DefaultClient.Do(newReq)
+	if err != nil || newResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected new token 200, got resp=%v err=%v", newResp, err)
+	}
+	newResp.Body.Close()
+
+	// Verify node 1 receives PeerSync carrying the updated revoked serial.
+	gotCRL := false
+	_ = stream1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for !gotCRL {
+		env, err := control.ReadEnvelope(stream1)
+		if err != nil {
+			t.Fatalf("waiting for PeerSync on node 1: %v", err)
+		}
+		if env.Type != control.MsgPeerSync {
+			continue
+		}
+		ps, err := control.DecodePayload[control.PeerSync](env)
+		if err != nil {
+			continue
+		}
+		if len(ps.RevokedSerials) == 1 && ps.RevokedSerials[0] == revSerial2 {
+			gotCRL = true
+		}
+	}
+
+	// Verify new TLS connection presents the rotated controller cert (serial2 != serial1).
+	tlsCfg, err := pki.LoadClientTLSConfig(caPEM, c1, k1, pki.ControllerDNSName, pki.ControlALPN)
+	if err != nil {
+		t.Fatalf("LoadClientTLSConfig rotated: %v", err)
+	}
+	connNew, err := quic.DialAddr(ctx, srv.ListenAddr().String(), tlsCfg, &quic.Config{})
+	if err != nil {
+		t.Fatalf("DialAddr rotated: %v", err)
+	}
+	defer connNew.CloseWithError(0, "done")
+	serial2 := pki.FormatSerial(connNew.ConnectionState().TLS.PeerCertificates[0].SerialNumber)
+	if serial2 == serial1 {
+		t.Fatalf("expected rotated controller cert serial != %s", serial1)
+	}
+}

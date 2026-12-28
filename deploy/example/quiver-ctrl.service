@@ -8,6 +8,7 @@ Type=simple
 User=quiver-ctrl
 Group=quiver-ctrl
 ExecStart=/usr/local/bin/quiver-ctrl -config /etc/quiver/controller.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
 CapabilityBoundingSet=

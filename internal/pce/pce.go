@@ -548,35 +548,35 @@ func validNodeID(id uint8) bool {
 	return id >= 1 && id <= 254
 }
 
-// SetPathPolicies validates and atomically replaces all per-pair Waypoint/Avoid policies.
-func (e *Engine) SetPathPolicies(policies []PathPolicy) error {
+// ValidatePathPolicies validates and normalizes path policies without mutating engine state.
+func ValidatePathPolicies(policies []PathPolicy) (map[pairKey]PathPolicy, error) {
 	next := make(map[pairKey]PathPolicy, len(policies))
 	for i, p := range policies {
 		if !validNodeID(p.SrcNode) || !validNodeID(p.DstNode) || p.SrcNode == p.DstNode {
-			return fmt.Errorf("pce: path_policies[%d]: invalid src/dst (%d, %d)", i, p.SrcNode, p.DstNode)
+			return nil, fmt.Errorf("pce: path_policies[%d]: invalid src/dst (%d, %d)", i, p.SrcNode, p.DstNode)
 		}
 		mode := p.Mode
 		if mode == "" {
 			mode = PathPolicyPrefer
 		}
 		if mode != PathPolicyPrefer && mode != PathPolicyStrict {
-			return fmt.Errorf("pce: path_policies[%d]: invalid mode %q", i, p.Mode)
+			return nil, fmt.Errorf("pce: path_policies[%d]: invalid mode %q", i, p.Mode)
 		}
 		if len(p.Via) > wire.MaxHops-1 {
-			return fmt.Errorf("pce: path_policies[%d]: via exceeds max %d waypoints", i, wire.MaxHops-1)
+			return nil, fmt.Errorf("pce: path_policies[%d]: via exceeds max %d waypoints", i, wire.MaxHops-1)
 		}
 		pk := makePair(p.SrcNode, p.DstNode)
 		if _, dup := next[pk]; dup {
-			return fmt.Errorf("pce: path_policies[%d]: duplicate policy for pair (%d, %d)", i, pk.a, pk.b)
+			return nil, fmt.Errorf("pce: path_policies[%d]: duplicate policy for pair (%d, %d)", i, pk.a, pk.b)
 		}
 
 		viaSet := make(map[uint8]bool, len(p.Via))
 		for _, id := range p.Via {
 			if !validNodeID(id) || id == p.SrcNode || id == p.DstNode {
-				return fmt.Errorf("pce: path_policies[%d]: invalid via node %d", i, id)
+				return nil, fmt.Errorf("pce: path_policies[%d]: invalid via node %d", i, id)
 			}
 			if viaSet[id] {
-				return fmt.Errorf("pce: path_policies[%d]: duplicate via node %d", i, id)
+				return nil, fmt.Errorf("pce: path_policies[%d]: duplicate via node %d", i, id)
 			}
 			viaSet[id] = true
 		}
@@ -584,10 +584,10 @@ func (e *Engine) SetPathPolicies(policies []PathPolicy) error {
 		avoid := slices.Clone(p.Avoid)
 		for _, id := range avoid {
 			if !validNodeID(id) || id == p.SrcNode || id == p.DstNode {
-				return fmt.Errorf("pce: path_policies[%d]: invalid avoid node %d", i, id)
+				return nil, fmt.Errorf("pce: path_policies[%d]: invalid avoid node %d", i, id)
 			}
 			if viaSet[id] {
-				return fmt.Errorf("pce: path_policies[%d]: node %d cannot appear in both via and avoid", i, id)
+				return nil, fmt.Errorf("pce: path_policies[%d]: node %d cannot appear in both via and avoid", i, id)
 			}
 		}
 		slices.Sort(avoid)
@@ -607,11 +607,165 @@ func (e *Engine) SetPathPolicies(policies []PathPolicy) error {
 			Mode:    mode,
 		}
 	}
+	return next, nil
+}
 
+// SetPathPolicies validates and atomically replaces all per-pair Waypoint/Avoid policies.
+func (e *Engine) SetPathPolicies(policies []PathPolicy) error {
+	next, err := ValidatePathPolicies(policies)
+	if err != nil {
+		return err
+	}
 	e.mu.Lock()
 	e.pathPolicies = next
 	e.mu.Unlock()
 	return nil
+}
+
+func fillPolicyDefaults(policy Policy) Policy {
+	def := DefaultPolicy()
+	if policy.TailWeight <= 0 {
+		policy.TailWeight = def.TailWeight
+	}
+	if policy.JitterWeight <= 0 {
+		policy.JitterWeight = def.JitterWeight
+	}
+	if policy.LossWeight <= 0 {
+		policy.LossWeight = def.LossWeight
+	}
+	if policy.MaxLossPct <= 0 {
+		policy.MaxLossPct = def.MaxLossPct
+	}
+	if policy.LoadWeight <= 0 {
+		policy.LoadWeight = def.LoadWeight
+	}
+	if policy.HysteresisRatio <= 0 {
+		policy.HysteresisRatio = def.HysteresisRatio
+	}
+	if policy.DegradeConfirm <= 0 {
+		policy.DegradeConfirm = def.DegradeConfirm
+	}
+	if policy.HoldDown <= 0 {
+		policy.HoldDown = def.HoldDown
+	}
+	return policy
+}
+
+// ReloadConfig validates and atomically applies updated policy, nodes, allowed links, and path policies.
+// Runtime drain and auto-drain flags are preserved for existing nodes unless spec.Drain is explicitly true.
+func (e *Engine) ReloadConfig(policy Policy, nodes []NodeSpec, allowed []LinkSpec, pathPolicies []PathPolicy, now time.Time) (removedNodeIDs []uint8, err error) {
+	nextPolicies, err := ValidatePathPolicies(pathPolicies)
+	if err != nil {
+		return nil, err
+	}
+	nextPolicy := fillPolicyDefaults(policy)
+
+	nextNodes := make(map[uint8]*NodeSpec, len(nodes))
+	for _, n := range nodes {
+		if !validNodeID(n.NodeID) {
+			return nil, fmt.Errorf("pce: invalid node_id %d in reload config", n.NodeID)
+		}
+		cp := n
+		cp.Prefixes = slices.Clone(n.Prefixes)
+		nextNodes[n.NodeID] = &cp
+	}
+
+	nextAllowed := make(map[pairKey]LinkSpec, len(allowed))
+	for _, l := range allowed {
+		if l.Dialer != 0 && l.Listener != 0 && l.Dialer != l.Listener {
+			nextAllowed[makePair(l.Dialer, l.Listener)] = l
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	// Preserve runtime drain and auto-drain state for surviving nodes.
+	for id, next := range nextNodes {
+		if prev, ok := e.nodes[id]; ok {
+			if prev.Drain && !next.Drain {
+				next.Drain = true
+			} else if next.Drain {
+				// Explicit config drain supersedes auto-drain ownership.
+				delete(e.autoDrained, id)
+			}
+		} else if next.Drain {
+			delete(e.autoDrained, id)
+		}
+	}
+
+	// Identify removed nodes and clean up their runtime state.
+	for id := range e.nodes {
+		if _, kept := nextNodes[id]; !kept {
+			removedNodeIDs = append(removedNodeIDs, id)
+			delete(e.autoDrained, id)
+			delete(e.onlineNodes, id)
+			delete(e.everOnline, id)
+			delete(e.suspectUntil, id)
+			delete(e.recentDownByTarget, id)
+		}
+	}
+	slices.Sort(removedNodeIDs)
+	if len(removedNodeIDs) > 0 {
+		removedSet := make(map[uint8]bool, len(removedNodeIDs))
+		for _, id := range removedNodeIDs {
+			removedSet[id] = true
+		}
+		for target, reporters := range e.recentDownByTarget {
+			for r := range reporters {
+				if removedSet[r] {
+					delete(reporters, r)
+				}
+			}
+			if len(reporters) == 0 {
+				delete(e.recentDownByTarget, target)
+			}
+		}
+		for k := range e.links {
+			if removedSet[k.from] || removedSet[k.to] {
+				delete(e.links, k)
+			}
+		}
+		for pk := range e.linkFamilies {
+			if removedSet[pk.a] || removedSet[pk.b] {
+				delete(e.linkFamilies, pk)
+			}
+		}
+		for pk := range e.pairs {
+			if removedSet[pk.a] || removedSet[pk.b] {
+				delete(e.pairs, pk)
+			}
+		}
+	}
+
+	// Prune link metrics / family state for pairs removed from allowed links.
+	for pk := range e.linkFamilies {
+		if _, ok := nextAllowed[pk]; !ok {
+			delete(e.linkFamilies, pk)
+		}
+	}
+	if len(nextAllowed) > 0 {
+		for k := range e.links {
+			if _, ok := nextAllowed[makePair(k.from, k.to)]; !ok {
+				delete(e.links, k)
+			}
+		}
+	}
+
+	e.policy = nextPolicy
+	e.nodes = nextNodes
+	e.allowed = nextAllowed
+	e.pathPolicies = nextPolicies
+	e.recordEventLocked(RouteEvent{
+		Timestamp: now,
+		Reason: fmt.Sprintf("config reloaded (nodes=%d, links=%d, path_policies=%d, removed=%d)",
+			len(nextNodes), len(nextAllowed), len(nextPolicies), len(removedNodeIDs)),
+	})
+	return removedNodeIDs, nil
 }
 
 // SnapshotPathPolicies returns copies of all normalized path policies sorted by (SrcNode, DstNode).
