@@ -35,6 +35,7 @@ type UDPRelayConfig struct {
 
 type relaySession struct {
 	clientAddr netip.AddrPort
+	targetAddr netip.AddrPort
 	upstream   *net.UDPConn
 	batchConn  *udpBatchConn
 	txState    txBatchState // owned exclusively by UDPRelay.readLoop
@@ -46,11 +47,14 @@ type relaySession struct {
 // UDPRelay forwards UDP datagrams between downstream clients and an upstream controller target.
 // Because traffic stays encrypted end-to-end with QUIC mTLS, the relay never terminates TLS.
 type UDPRelay struct {
-	cfg         UDPRelayConfig
-	logger      *slog.Logger
-	listenConn  *net.UDPConn
-	listenBatch *udpBatchConn
-	targetAddr  netip.AddrPort
+	cfg           UDPRelayConfig
+	logger        *slog.Logger
+	listenConn    *net.UDPConn
+	listenBatch   *udpBatchConn
+	targetAddr    atomic.Pointer[netip.AddrPort]
+	idleTimeoutNS atomic.Int64
+	maxSessions   atomic.Int32
+	reapResetCh   chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -102,11 +106,15 @@ func NewUDPRelay(cfg UDPRelayConfig) (*UDPRelay, error) {
 		logger:      logger,
 		listenConn:  listenConn,
 		listenBatch: listenBatch,
-		targetAddr:  normalizeAddrPort(targetAddr.AddrPort()),
+		reapResetCh: make(chan struct{}, 1),
 		ctx:         ctx,
 		cancel:      cancel,
 		sessions:    make(map[netip.AddrPort]*relaySession),
 	}
+	normTarget := normalizeAddrPort(targetAddr.AddrPort())
+	r.targetAddr.Store(&normTarget)
+	r.idleTimeoutNS.Store(int64(cfg.IdleTimeout))
+	r.maxSessions.Store(int32(cfg.MaxSessions))
 	empty := make(map[netip.AddrPort]*relaySession)
 	r.snap.Store(&empty)
 	return r, nil
@@ -120,6 +128,87 @@ func (r *UDPRelay) publishSnapLocked() {
 // LocalAddr returns the bound listening UDP address.
 func (r *UDPRelay) LocalAddr() net.Addr {
 	return r.listenConn.LocalAddr()
+}
+
+// UpdateConfig validates and applies a new target address, idle timeout, and session cap
+// without closing the listening UDP socket. If the target address changes, active upstream
+// sessions are closed so subsequent packets establish fresh upstream sockets to the new target.
+func (r *UDPRelay) UpdateConfig(targetAddr string, idleTimeout time.Duration, maxSessions int) error {
+	if targetAddr == "" {
+		return fmt.Errorf("udprelay: target_addr is required")
+	}
+	resolved, err := net.ResolveUDPAddr("udp", targetAddr)
+	if err != nil {
+		return fmt.Errorf("udprelay: resolve target %q: %w", targetAddr, err)
+	}
+	r.UpdateResolvedConfig(resolved.AddrPort(), idleTimeout, maxSessions)
+	return nil
+}
+
+// UpdateResolvedConfig atomically applies a pre-resolved target address, idle timeout,
+// and session cap without performing DNS resolution or closing the listening UDP socket.
+func (r *UDPRelay) UpdateResolvedConfig(target netip.AddrPort, idleTimeout time.Duration, maxSessions int) {
+	if idleTimeout <= 0 {
+		idleTimeout = defaultRelayIdleTimeout
+	}
+	if maxSessions <= 0 {
+		if r.cfg.ControlQoS {
+			maxSessions = defaultControlMaxSessions
+		} else {
+			maxSessions = defaultDataMaxSessions
+		}
+	}
+
+	newTarget := normalizeAddrPort(target)
+
+	r.mu.Lock()
+	oldTarget := *r.targetAddr.Load()
+	oldIdle := time.Duration(r.idleTimeoutNS.Load())
+
+	r.targetAddr.Store(&newTarget)
+	r.idleTimeoutNS.Store(int64(idleTimeout))
+	r.maxSessions.Store(int32(maxSessions))
+
+	dirty := false
+	if newTarget != oldTarget {
+		for k, sess := range r.sessions {
+			sess.closed.Store(true)
+			sess.cancel()
+			_ = sess.upstream.Close()
+			delete(r.sessions, k)
+			dirty = true
+		}
+	} else if maxSessions > 0 && len(r.sessions) > maxSessions {
+		for len(r.sessions) > maxSessions {
+			var oldestKey netip.AddrPort
+			var oldest *relaySession
+			for k, s := range r.sessions {
+				if oldest == nil || s.lastActive.Load() < oldest.lastActive.Load() {
+					oldestKey = k
+					oldest = s
+				}
+			}
+			if oldest == nil {
+				break
+			}
+			oldest.closed.Store(true)
+			oldest.cancel()
+			_ = oldest.upstream.Close()
+			delete(r.sessions, oldestKey)
+			dirty = true
+		}
+	}
+	if dirty {
+		r.publishSnapLocked()
+	}
+	r.mu.Unlock()
+
+	if idleTimeout != oldIdle {
+		select {
+		case r.reapResetCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Start begins forwarding datagrams and reaping idle sessions.
@@ -157,9 +246,7 @@ func (r *UDPRelay) readLoop() {
 	var rxState rxBatchState
 	var outPkts [MaxBatchSize][]byte
 	var outAddrs [MaxBatchSize]netip.AddrPort
-	for i := range outAddrs {
-		outAddrs[i] = r.targetAddr
-	}
+	var cachedTarget netip.AddrPort
 
 	var lastClient netip.AddrPort
 	var lastSess *relaySession
@@ -178,6 +265,16 @@ func (r *UDPRelay) readLoop() {
 		sessMap := *r.snap.Load()
 		var grpSess *relaySession
 		grpLen := 0
+		flushGroup := func(sess *relaySession, count int) {
+			if sess.targetAddr != cachedTarget {
+				for j := range outAddrs {
+					outAddrs[j] = sess.targetAddr
+				}
+				cachedTarget = sess.targetAddr
+			}
+			sess.lastActive.Store(nowNS)
+			_ = sess.batchConn.WriteBatch(&sess.txState, outPkts[:count], outAddrs[:count])
+		}
 
 		for i := range n {
 			clientAddr := normalizeAddrPort(rxAddrs[i])
@@ -200,8 +297,7 @@ func (r *UDPRelay) readLoop() {
 			}
 
 			if grpSess != nil && sess != grpSess {
-				grpSess.lastActive.Store(nowNS)
-				_ = grpSess.batchConn.WriteBatch(&grpSess.txState, outPkts[:grpLen], outAddrs[:grpLen])
+				flushGroup(grpSess, grpLen)
 				grpLen = 0
 			}
 			grpSess = sess
@@ -209,8 +305,7 @@ func (r *UDPRelay) readLoop() {
 			grpLen++
 		}
 		if grpSess != nil && grpLen > 0 {
-			grpSess.lastActive.Store(nowNS)
-			_ = grpSess.batchConn.WriteBatch(&grpSess.txState, outPkts[:grpLen], outAddrs[:grpLen])
+			flushGroup(grpSess, grpLen)
 		}
 	}
 }
@@ -221,7 +316,7 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 	if sess, ok := r.sessions[clientAddr]; ok && !sess.closed.Load() {
 		return sess, nil
 	}
-	if r.cfg.MaxSessions > 0 && len(r.sessions) >= r.cfg.MaxSessions {
+	if maxSess := int(r.maxSessions.Load()); maxSess > 0 && len(r.sessions) >= maxSess {
 		var oldestKey netip.AddrPort
 		var oldest *relaySession
 		for k, s := range r.sessions {
@@ -237,8 +332,9 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 			delete(r.sessions, oldestKey)
 		}
 	}
+	target := *r.targetAddr.Load()
 	bindAddr := "0.0.0.0:0"
-	if r.targetAddr.Addr().Is6() {
+	if target.Addr().Is6() {
 		bindAddr = "[::]:0"
 	}
 	upstreamBuf := relayDataUpstreamBuf
@@ -260,6 +356,7 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 	sCtx, sCancel := context.WithCancel(r.ctx)
 	sess := &relaySession{
 		clientAddr: clientAddr,
+		targetAddr: target,
 		upstream:   upstream,
 		batchConn:  upBatch,
 		cancel:     sCancel,
@@ -311,16 +408,23 @@ func (r *UDPRelay) getOrCreateSession(clientAddr netip.AddrPort) (*relaySession,
 }
 
 func (r *UDPRelay) reapLoop() {
-	interval := min(max(r.cfg.IdleTimeout/3, 50*time.Millisecond), 15*time.Second)
-	ticker := time.NewTicker(interval)
+	reapInterval := func(idle time.Duration) time.Duration {
+		return min(max(idle/3, 50*time.Millisecond), 15*time.Second)
+	}
+	idle := time.Duration(r.idleTimeoutNS.Load())
+	ticker := time.NewTicker(reapInterval(idle))
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
+		case <-r.reapResetCh:
+			idle = time.Duration(r.idleTimeoutNS.Load())
+			ticker.Reset(reapInterval(idle))
 		case now := <-ticker.C:
-			cutoff := now.Add(-r.cfg.IdleTimeout).UnixNano()
+			idle = time.Duration(r.idleTimeoutNS.Load())
+			cutoff := now.Add(-idle).UnixNano()
 			dirty := false
 			r.mu.Lock()
 			for k, sess := range r.sessions {

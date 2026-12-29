@@ -13,6 +13,7 @@ import (
 
 	"github.com/soasurs/quiver/internal/control"
 	"github.com/soasurs/quiver/internal/controller"
+	"github.com/soasurs/quiver/internal/forward"
 	"github.com/soasurs/quiver/internal/pce"
 	"github.com/soasurs/quiver/internal/pki"
 	"github.com/soasurs/quiver/internal/tun"
@@ -615,5 +616,175 @@ func TestAgentMultiControllerRelays(t *testing.T) {
 	agEdge.ctrlMu.RUnlock()
 	if cnt != 2 {
 		t.Fatalf("expected edge connected to 2 controllers concurrently, got %d", cnt)
+	}
+}
+
+func TestAgentPortForwardsHotReload(t *testing.T) {
+	caPEM, caKeyPEM, err := pki.GenerateCA("Test CA", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	c1, k1, err := pki.IssueNodeCert(caPEM, caKeyPEM, 1, "n1", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("IssueNodeCert: %v", err)
+	}
+
+	// TCP echo backend A and B.
+	startTCPEcho := func(tag string) net.Listener {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("tcp echo %s: %v", tag, err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					buf := make([]byte, 256)
+					n, err := c.Read(buf)
+					if err != nil {
+						return
+					}
+					_, _ = c.Write(append([]byte(tag+":"), buf[:n]...))
+				}()
+			}
+		}()
+		return ln
+	}
+	echoA := startTCPEcho("A")
+	echoB := startTCPEcho("B")
+
+	udpEcho, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("udp echo: %v", err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, addr, err := udpEcho.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpEcho.WriteToUDP(append([]byte("U:"), buf[:n]...), addr)
+		}
+	}()
+
+	cfg := Config{
+		NodeID:     1,
+		Name:       "n1",
+		Role:       control.RoleOversea,
+		ListenAddr: "127.0.0.1:0",
+	}
+	ag, err := New(Options{Config: cfg, CAPEM: caPEM, CertPEM: c1, KeyPEM: k1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ag.Start()
+	defer ag.Close()
+
+	if len(ag.ForwardTCPAddrs()) != 0 || len(ag.ForwardUDPAddrs()) != 0 {
+		t.Fatalf("expected 0 initial forwards, got tcp=%d udp=%d", len(ag.ForwardTCPAddrs()), len(ag.ForwardUDPAddrs()))
+	}
+
+	reserveTCP := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve tcp: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	reserveUDP := func() string {
+		u, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatalf("reserve udp: %v", err)
+		}
+		addr := u.LocalAddr().String()
+		_ = u.Close()
+		return addr
+	}
+	tcpListen := reserveTCP()
+	udpListen := reserveUDP()
+
+	// 1. Add TCP + UDP port forwards via Reload.
+	cfgAdd := cfg
+	cfgAdd.PortForwards = []forward.Rule{
+		{Name: "tcp-fwd", Listen: tcpListen, Target: echoA.Addr().String(), Proto: "tcp"},
+		{Name: "udp-fwd", Listen: udpListen, Target: udpEcho.LocalAddr().String(), Proto: "udp", IdleTimeoutSec: 10},
+	}
+	if err := ag.Reload(cfgAdd, caPEM, c1, k1); err != nil {
+		t.Fatalf("Reload add forwards: %v", err)
+	}
+	checkTCP := func(want string) {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", tcpListen, 2*time.Second)
+		if err != nil {
+			t.Fatalf("tcp dial: %v", err)
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("hi"))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil || string(buf[:n]) != want {
+			t.Fatalf("tcp echo=%q err=%v want %q", buf[:n], err, want)
+		}
+	}
+	checkTCP("A:hi")
+
+	raddr, err := net.ResolveUDPAddr("udp", udpListen)
+	if err != nil {
+		t.Fatalf("resolve udp: %v", err)
+	}
+	uc, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	_, _ = uc.Write([]byte("hi"))
+	_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ubuf := make([]byte, 64)
+	n, err := uc.Read(ubuf)
+	_ = uc.Close()
+	if err != nil || string(ubuf[:n]) != "U:hi" {
+		t.Fatalf("udp echo=%q err=%v want U:hi", ubuf[:n], err)
+	}
+
+	// 2. Invalid reload (bad identity or bad forward rule) must keep existing forwarders untouched.
+	cfgBad := cfgAdd
+	cfgBad.PortForwards = []forward.Rule{{Name: "bad", Listen: tcpListen, Target: echoB.Addr().String(), Proto: "icmp"}}
+	if err := ag.Reload(cfgBad, caPEM, c1, k1); err == nil {
+		t.Fatal("expected invalid proto reload to fail")
+	}
+	checkTCP("A:hi")
+	if err := ag.Reload(cfgAdd, caPEM, []byte("bad"), k1); err == nil {
+		t.Fatal("expected invalid identity reload to fail")
+	}
+	checkTCP("A:hi")
+
+	// 3. Update TCP target in-place.
+	cfgUpd := cfgAdd
+	cfgUpd.PortForwards = []forward.Rule{
+		{Name: "tcp-fwd", Listen: tcpListen, Target: echoB.Addr().String(), Proto: "tcp"},
+	}
+	if err := ag.Reload(cfgUpd, caPEM, c1, k1); err != nil {
+		t.Fatalf("Reload update: %v", err)
+	}
+	checkTCP("B:hi")
+	if len(ag.ForwardUDPAddrs()) != 0 {
+		t.Fatalf("expected UDP forward removed, got %d", len(ag.ForwardUDPAddrs()))
+	}
+
+	// 4. Remove all forwards.
+	if err := ag.Reload(cfg, caPEM, c1, k1); err != nil {
+		t.Fatalf("Reload clear: %v", err)
+	}
+	if len(ag.ForwardTCPAddrs()) != 0 || len(ag.ForwardUDPAddrs()) != 0 {
+		t.Fatalf("expected 0 forwards after clear, got tcp=%d udp=%d", len(ag.ForwardTCPAddrs()), len(ag.ForwardUDPAddrs()))
 	}
 }

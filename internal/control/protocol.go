@@ -157,18 +157,21 @@ type HAVoteResp struct {
 // HAHeartbeat is sent periodically by the active leader to maintain its quorum lease
 // and replicate manual operator drain state to standby controllers.
 type HAHeartbeat struct {
-	Term         uint64           `json:"term"`
-	LeaderID     string           `json:"leader_id"`
-	Priority     int              `json:"priority"`
-	Epoch        uint64           `json:"epoch,omitzero"`
-	ManualDrains map[uint8]string `json:"manual_drains,omitempty"`
+	Term             uint64            `json:"term"`
+	LeaderID         string            `json:"leader_id"`
+	Priority         int               `json:"priority"`
+	Epoch            uint64            `json:"epoch,omitzero"`
+	ManualDrains     map[uint8]string  `json:"manual_drains,omitempty"`
+	ConfigHash       string            `json:"config_hash,omitempty"`
+	PeerConfigHashes map[string]string `json:"peer_config_hashes,omitempty"`
 }
 
 // HAHeartbeatResp acknowledges an HAHeartbeat.
 type HAHeartbeatResp struct {
-	Term   uint64 `json:"term"`
-	FromID string `json:"from_id"`
-	OK     bool   `json:"ok"`
+	Term       uint64 `json:"term"`
+	FromID     string `json:"from_id"`
+	OK         bool   `json:"ok"`
+	ConfigHash string `json:"config_hash,omitempty"`
 }
 
 // HAStepDown notifies peer controllers that the leader is relinquishing leadership.

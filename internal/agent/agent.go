@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,7 @@ type agentCtrlSession struct {
 
 // Agent runs either as an Edge node (with TUN + source-routing FIB) or a Relay node (zero-TUN).
 type Agent struct {
+	reloadMu     sync.Mutex
 	cfgMu        sync.RWMutex
 	cfg          Config
 	opts         Options
@@ -178,22 +180,21 @@ func New(opts Options) (*Agent, error) {
 		a.ctrlRelays = append(a.ctrlRelays, relay)
 	}
 
-	if len(cfg.PortForwards) > 0 {
-		// Pass fwmark=0 so forwarded connections route normally into the overlay TUN (qv0).
-		fwdMgr, err := forward.NewManager(cfg.PortForwards, 0, logger.With("component", "forward"))
-		if err != nil {
-			for _, prev := range a.ctrlRelays {
-				_ = prev.Close()
-			}
-			_ = pool.Close()
-			if ownsTUN && dev != nil {
-				_ = dev.Close()
-			}
-			cancel()
-			return nil, fmt.Errorf("agent: port forwards: %w", err)
+	// Always initialize forward.Manager (even when empty) so hot reload can add rules dynamically.
+	// Pass fwmark=0 so forwarded connections route normally into the overlay TUN (qv0).
+	fwdMgr, err := forward.NewManager(cfg.PortForwards, 0, logger.With("component", "forward"))
+	if err != nil {
+		for _, prev := range a.ctrlRelays {
+			_ = prev.Close()
 		}
-		a.fwd = fwdMgr
+		_ = pool.Close()
+		if ownsTUN && dev != nil {
+			_ = dev.Close()
+		}
+		cancel()
+		return nil, fmt.Errorf("agent: port forwards: %w", err)
 	}
+	a.fwd = fwdMgr
 
 	if len(cfg.StaticPeers) > 0 {
 		a.pool.SyncPeers(cfg.StaticPeers)
@@ -226,6 +227,22 @@ func (a *Agent) LocalDataAddr() net.Addr {
 	return a.pool.LocalAddr()
 }
 
+// ForwardTCPAddrs returns the currently bound TCP port-forwarding listener addresses.
+func (a *Agent) ForwardTCPAddrs() []net.Addr {
+	if a.fwd == nil {
+		return nil
+	}
+	return a.fwd.TCPAddrs()
+}
+
+// ForwardUDPAddrs returns the currently bound UDP port-forwarding relay addresses.
+func (a *Agent) ForwardUDPAddrs() []net.Addr {
+	if a.fwd == nil {
+		return nil
+	}
+	return a.fwd.UDPAddrs()
+}
+
 // FIB returns the agent's local forwarding store for inspection.
 func (a *Agent) FIB() *fib.Store {
 	return a.fib
@@ -252,11 +269,25 @@ func (a *Agent) Start() {
 	}
 }
 
-// Reload validates and hot-swaps reloadable agent config, identity PEMs, and CRL
-// without exiting or interrupting active forwarding sessions.
+// Reload validates and hot-swaps reloadable agent config, port forwards, identity PEMs,
+// and CRL without exiting or interrupting active forwarding sessions.
 func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
 	if len(caPEM) == 0 || len(certPEM) == 0 || len(keyPEM) == 0 {
 		return errors.New("agent: reload requires CA, cert, and key PEMs")
+	}
+	// Pre-validate identity and CRL before mutating port forwarders for full atomicity.
+	if _, _, _, err := pki.LoadIdentity(caPEM, certPEM, keyPEM); err != nil {
+		return fmt.Errorf("agent: reload identity: %w", err)
+	}
+	if _, err := pki.ParseSerialSet(cfg.RevokedSerials); err != nil {
+		return fmt.Errorf("agent: reload revoked serials: %w", err)
+	}
+	if a.fwd != nil {
+		if err := a.fwd.Reload(cfg.PortForwards); err != nil {
+			return fmt.Errorf("agent: reload port forwards: %w", err)
+		}
 	}
 	if err := a.pool.UpdateIdentity(caPEM, certPEM, keyPEM); err != nil {
 		return err
@@ -273,12 +304,16 @@ func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
 	a.cfg.ControllerDNS = cfg.ControllerDNS
 	a.cfg.Controllers = cfg.Controllers
 	a.cfg.ReportIntervalSec = cfg.ReportIntervalSec
+	a.cfg.PortForwards = slices.Clone(cfg.PortForwards)
 	a.opts.CAPEM = caPEM
 	a.opts.CertPEM = certPEM
 	a.opts.KeyPEM = keyPEM
 	a.cfgMu.Unlock()
 
-	a.logger.Info("agent config and identity reloaded", "revoked_serials", len(cfg.RevokedSerials))
+	a.logger.Info("agent config and identity reloaded",
+		"revoked_serials", len(cfg.RevokedSerials),
+		"port_forwards", len(cfg.PortForwards),
+	)
 	return nil
 }
 
