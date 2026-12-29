@@ -234,6 +234,7 @@ type ReloadResult struct {
 	RemovedNodes    []int    `json:"removed_nodes,omitempty"`
 	RevokedSessions []int    `json:"revoked_sessions,omitempty"`
 	TLSUpdated      bool     `json:"tls_updated"`
+	ConfigHash      string   `json:"config_hash,omitempty"`
 	Warnings        []string `json:"warnings,omitempty"`
 }
 
@@ -256,6 +257,7 @@ type Server struct {
 
 	startedAt  time.Time
 	epoch      atomic.Uint64
+	configHash atomic.Pointer[string]
 	authToken  atomic.Pointer[string]
 	reloadFn   atomic.Pointer[func() (ReloadResult, error)]
 	recompute  chan struct{}
@@ -359,6 +361,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	tok := opts.HTTPAuthToken
 	s.authToken.Store(&tok)
 	s.epoch.Store(uint64(time.Now().UnixMilli()))
+	initHash := computeClusterConfigHash(engine.Policy(), opts.Nodes, opts.AllowedLinks, engine.SnapshotPathPolicies(), revokedList)
+	s.configHash.Store(&initHash)
 
 	ha, err := newHAManager(opts.HA, haHooks{
 		getTLS: func() (caPEM, certPEM, keyPEM []byte) {
@@ -369,6 +373,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		isRevoked:    s.isSerialRevoked,
 		epoch:        s.epoch.Load,
 		manualDrains: s.engine.SnapshotManualDrains,
+		configHash:   s.ConfigHash,
 		onRoleChange: s.handleHARoleChange,
 		onHeartbeat:  s.handleHAHeartbeat,
 	}, logger)
@@ -431,6 +436,15 @@ func (s *Server) HTTPAddr() net.Addr {
 // Epoch returns the current controller FIB epoch.
 func (s *Server) Epoch() uint64 {
 	return s.epoch.Load()
+}
+
+// ConfigHash returns the SHA-256 hex digest of the canonical cluster configuration.
+func (s *Server) ConfigHash() string {
+	p := s.configHash.Load()
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 // Start launches the QUIC accept loop, PCE loop, HA loop, and optional HTTP API.
@@ -628,6 +642,10 @@ func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
 		_ = d.sess.conn.CloseWithError(1, d.reason)
 	}
 
+	nextHash := computeClusterConfigHash(s.engine.Policy(), opts.Nodes, opts.AllowedLinks, s.engine.SnapshotPathPolicies(), revokedList)
+	s.configHash.Store(&nextHash)
+	s.ha.onConfigHashChanged()
+
 	s.triggerPeerSync()
 	s.triggerRecompute()
 
@@ -640,6 +658,7 @@ func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
 		RemovedNodes:    uint8sToInts(removedIDs),
 		RevokedSessions: uint8sToInts(revokedIDs),
 		TLSUpdated:      updateTLS,
+		ConfigHash:      nextHash,
 	}
 	s.logger.Info("controller config reloaded",
 		"nodes", res.Nodes,
@@ -649,6 +668,7 @@ func (s *Server) Reload(opts ReloadOptions) (ReloadResult, error) {
 		"removed_nodes", res.RemovedNodes,
 		"revoked_sessions", res.RevokedSessions,
 		"tls_updated", res.TLSUpdated,
+		"config_hash", shortConfigHash(nextHash),
 	)
 	return res, nil
 }

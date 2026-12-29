@@ -122,13 +122,14 @@ Some cloud VPC gateways advertise `eth0` MTU `1500` while silently clamping or f
 
 - **Zero-downtime hot reload**:
   - `quiver-ctrl` supports `systemctl reload quiver-ctrl` (`SIGHUP`) or `quiverctl reload` (`POST /api/reload`) to atomically reload TLS certificates, `revoked_serials`, `http_auth_token`, PCE policy, `nodes`, `allowed_links`, and `path_policies` while preserving runtime drain flags and unaffected agent sessions. Removed or revoked node sessions are torn down immediately.
-  - `quiverd` supports `systemctl reload quiverd` (`SIGHUP`) to rotate CA/leaf certificates, `revoked_serials`, controller addresses, and `shutdown_drain_ms` without interrupting active data-plane tunnels.
+  - `quiverd` supports `systemctl reload quiverd` (`SIGHUP`) to atomically rotate CA/leaf certificates, `revoked_serials`, controller addresses, `shutdown_drain_ms`, and `port_forwards` (diff-reconciled: unchanged listeners stay bound without dropping connections, target/limit changes apply in place, and bind failures roll back cleanly) without interrupting active data-plane tunnels.
 - **Multi-controller HA (recommended: 3 controllers)**:
   - No additional firewall ports are required — peer traffic shares `:9443/udp` via `quiver-ha-v1` ALPN.
   - Enable `ha` in `/etc/quiver/controller.json` on all three controllers with unique `id`, descending `priority` (e.g., `100`, `80`, `60`), and mutual `peers` lists.
   - Ensure each controller host has `controller.pem` (carrying `DNS:controller.quiver.internal` and `URI:spiffe://quiver/controller`), `controller.key` (`0600` owned by `quiver-ctrl`), and the `0751` `/etc/quiver` cross-user layout above.
   - Configure `control_relays` on relay nodes (one port per controller) and `controllers` on domestic edges (one group per **controller instance**, with `addrs` listing redundant paths — primary relay, backup relay, or direct — to that same controller) so every edge maintains concurrent sessions to all controllers simultaneously.
   - Trigger a controlled leadership handoff before maintenance with `POST /api/ha/stepdown` (authenticated).
+  - Controllers exchange canonical SHA-256 `config_hash` digests over `policy`, `nodes`, `allowed_links`, `path_policies`, and `revoked_serials` on HA heartbeats. Drift is advisory (safe for rolling reloads) and surfaces as `ha.config_drift` in `/api/topology`, warning logs, and the dashboard badge/inspector until all peers align.
 - **Rolling upgrades**: Drain or restart in waves so backup/standby paths carry traffic:
   1. Optional: `quiverctl drain --id <node> --reason "upgrade"`
   2. Atomically replace binary: `sudo install -m 0755 quiverd.new /usr/local/bin/quiverd && sudo systemctl restart quiverd`

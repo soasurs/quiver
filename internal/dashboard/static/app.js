@@ -224,14 +224,17 @@ function renderHeaderAndKPIs() {
   const ha = topo.ha;
   if (ha?.enabled) {
     const isLeader = ha.role === "leader";
-    dom.haBadge.className = `ha-badge ${isLeader ? "leader" : "standby"}`;
-    dom.haBadge.textContent = t(isLeader ? "ha.leader" : "ha.standby");
-    dom.haBadge.title = t("ha.badgeTip", {
+    const hasDrift = Boolean(ha.config_drift);
+    const roleLabel = t(isLeader ? "ha.leader" : "ha.standby");
+    dom.haBadge.className = `ha-badge ${isLeader ? "leader" : "standby"}${hasDrift ? " drift" : ""}`;
+    dom.haBadge.textContent = hasDrift ? t("ha.driftBadge", { role: roleLabel }) : roleLabel;
+    const shortCfg = ha.config_hash ? ha.config_hash.slice(0, 8) : "—";
+    dom.haBadge.title = `${t("ha.badgeTip", {
       id: ha.id || "—",
       role: ha.role,
       term: ha.term || 0,
       leader: ha.leader_id || "—",
-    });
+    })} · ${t("ha.cfgHash", { hash: shortCfg })}`;
   } else {
     dom.haBadge.className = "ha-badge hidden";
     dom.haBadge.textContent = "";
@@ -375,15 +378,33 @@ function renderClusterInspector() {
   if (ha?.enabled) {
     const roleLabel = t(ha.role === "leader" ? "ha.leader" : "ha.standby");
     dom.inspectorBody.appendChild(el("div", { class: "section-title", text: t("ha.section", { role: roleLabel, term: ha.term || 0 }) }));
-    dom.inspectorBody.appendChild(el("div", {
+    const metaParts = [t("ha.quorumMeta", {
+      id: ha.id || "—",
+      prio: ha.priority ?? 0,
+      quorum: ha.quorum || 0,
+      leader: ha.leader_id || "—",
+    })];
+    const localShort = ha.config_hash ? ha.config_hash.slice(0, 8) : "";
+    if (localShort) {
+      metaParts.push(t("ha.cfgHash", { hash: localShort }));
+    }
+    const metaEl = el("div", {
       class: "mono muted",
-      text: t("ha.quorumMeta", {
-        id: ha.id || "—",
-        prio: ha.priority ?? 0,
-        quorum: ha.quorum || 0,
-        leader: ha.leader_id || "—",
-      }),
-    }));
+      text: metaParts.join(" · "),
+    });
+    if (ha.config_hash) {
+      metaEl.title = ha.config_hash;
+    }
+    dom.inspectorBody.appendChild(metaEl);
+
+    const driftedPeers = (ha.peers || []).filter((p) => p.config_drift).map((p) => p.id);
+    if (ha.config_drift && driftedPeers.length) {
+      dom.inspectorBody.appendChild(el("div", {
+        class: "ha-drift-warn",
+        text: t("ha.driftBanner", { peers: driftedPeers.join(", ") }),
+      }));
+    }
+
     const haList = el("div", { class: "ha-list" });
     haList.appendChild(el("div", { class: "ha-row" },
       el("span", { class: "mono", text: `${ha.id || "—"} (${t("ha.self")})` }),
@@ -392,10 +413,24 @@ function renderClusterInspector() {
     for (const p of ha.peers || []) {
       const peerLabel = p.id === ha.leader_id ? t("ha.leader") : t(p.healthy ? "ha.healthy" : "ha.unreachable");
       const peerTone = !p.healthy ? "bad" : (p.id === ha.leader_id ? "ok" : "accent");
-      haList.appendChild(el("div", { class: "ha-row" },
+      const badges = el("span");
+      if (p.config_drift) {
+        const dp = pill(t("ha.drift"), "bad");
+        dp.title = t("ha.peerDriftTip", {
+          peer: (p.config_hash || "—").slice(0, 12),
+          local: (ha.config_hash || "—").slice(0, 12),
+        });
+        badges.appendChild(dp);
+      }
+      badges.appendChild(pill(peerLabel, peerTone));
+      const row = el("div", { class: "ha-row" },
         el("span", { class: "mono", text: `${p.id} · p${p.priority ?? 0}` }),
-        el("span", null, pill(peerLabel, peerTone)),
-      ));
+        badges,
+      );
+      if (p.config_hash) {
+        row.title = t("ha.peerHashTip", { hash: p.config_hash });
+      }
+      haList.appendChild(row);
     }
     dom.inspectorBody.appendChild(haList);
   }

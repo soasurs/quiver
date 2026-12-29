@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -45,23 +46,27 @@ type HAConfig struct {
 
 // HAPeerStatus reports observed health of a peer controller.
 type HAPeerStatus struct {
-	ID       string    `json:"id"`
-	Addr     string    `json:"addr"`
-	Priority int       `json:"priority,omitzero"`
-	Healthy  bool      `json:"healthy"`
-	LastSeen time.Time `json:"last_seen,omitzero"`
+	ID          string    `json:"id"`
+	Addr        string    `json:"addr"`
+	Priority    int       `json:"priority,omitzero"`
+	Healthy     bool      `json:"healthy"`
+	LastSeen    time.Time `json:"last_seen,omitzero"`
+	ConfigHash  string    `json:"config_hash,omitempty"`
+	ConfigDrift bool      `json:"config_drift,omitzero"`
 }
 
 // HASnapshot is the JSON-friendly HA status returned by HTTP APIs.
 type HASnapshot struct {
-	Enabled  bool           `json:"enabled"`
-	ID       string         `json:"id,omitempty"`
-	Role     string         `json:"role"`
-	LeaderID string         `json:"leader_id,omitempty"`
-	Term     uint64         `json:"term,omitzero"`
-	Quorum   int            `json:"quorum,omitzero"`
-	Priority int            `json:"priority,omitzero"`
-	Peers    []HAPeerStatus `json:"peers,omitempty"`
+	Enabled     bool           `json:"enabled"`
+	ID          string         `json:"id,omitempty"`
+	Role        string         `json:"role"`
+	LeaderID    string         `json:"leader_id,omitempty"`
+	Term        uint64         `json:"term,omitzero"`
+	Quorum      int            `json:"quorum,omitzero"`
+	Priority    int            `json:"priority,omitzero"`
+	ConfigHash  string         `json:"config_hash,omitempty"`
+	ConfigDrift bool           `json:"config_drift,omitzero"`
+	Peers       []HAPeerStatus `json:"peers,omitempty"`
 }
 
 type haHooks struct {
@@ -69,22 +74,32 @@ type haHooks struct {
 	isRevoked    func(cert *x509.Certificate) bool
 	epoch        func() uint64
 	manualDrains func() map[uint8]string
+	configHash   func() string
 	onRoleChange func(isLeader bool, leaderID string, term uint64)
 	onHeartbeat  func(epoch uint64, manualDrains map[uint8]string)
 }
 
-type haManager struct {
-	cfg       HAConfig
-	hooks     haHooks
-	logger    *slog.Logger
-	quorum    int
-	lease     time.Duration
-	heartbeat time.Duration
+type haDriftLog struct {
+	peerID    string
+	localHash string
+	peerHash  string
+	resolved  bool
+}
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	wakeCh chan struct{}
+type haManager struct {
+	cfg        HAConfig
+	hooks      haHooks
+	logger     *slog.Logger
+	quorum     int
+	lease      time.Duration
+	heartbeat  time.Duration
+	knownPeers map[string]bool
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	wakeCh  chan struct{}
+	forceHB atomic.Bool
 
 	mu               sync.RWMutex
 	role             string
@@ -95,6 +110,9 @@ type haManager struct {
 	suppressUntil    time.Time
 	peerAck          map[string]time.Time
 	peerSeen         map[string]time.Time
+	peerConfigHash   map[string]string
+	peerHashSeen     map[string]time.Time
+	peerDriftSig     map[string]string
 
 	connMu    sync.Mutex
 	peerConns map[string]*quic.Conn
@@ -142,23 +160,31 @@ func newHAManager(cfg HAConfig, hooks haHooks, logger *slog.Logger) (*haManager,
 
 	ctx, cancel := context.WithCancel(context.Background())
 	quorum := (1+len(cfg.Peers))/2 + 1
+	knownPeers := make(map[string]bool, len(cfg.Peers))
+	for _, p := range cfg.Peers {
+		knownPeers[p.ID] = true
+	}
 
 	return &haManager{
-		cfg:       cfg,
-		hooks:     hooks,
-		logger:    logger.With("component", "ha", "ha_id", cfg.ID),
-		quorum:    quorum,
-		lease:     time.Duration(leaseMs) * time.Millisecond,
-		heartbeat: time.Duration(hbMs) * time.Millisecond,
-		ctx:       ctx,
-		cancel:    cancel,
-		wakeCh:    make(chan struct{}, 1),
-		role:      HARoleStandby,
-		peerAck:   make(map[string]time.Time, len(cfg.Peers)),
-		peerSeen:  make(map[string]time.Time, len(cfg.Peers)),
-		peerConns: make(map[string]*quic.Conn, len(cfg.Peers)),
-		peerUDPs:  make(map[string]*net.UDPConn, len(cfg.Peers)),
-		peerTrs:   make(map[string]*quic.Transport, len(cfg.Peers)),
+		cfg:            cfg,
+		hooks:          hooks,
+		logger:         logger.With("component", "ha", "ha_id", cfg.ID),
+		quorum:         quorum,
+		lease:          time.Duration(leaseMs) * time.Millisecond,
+		heartbeat:      time.Duration(hbMs) * time.Millisecond,
+		knownPeers:     knownPeers,
+		ctx:            ctx,
+		cancel:         cancel,
+		wakeCh:         make(chan struct{}, 1),
+		role:           HARoleStandby,
+		peerAck:        make(map[string]time.Time, len(cfg.Peers)),
+		peerSeen:       make(map[string]time.Time, len(cfg.Peers)),
+		peerConfigHash: make(map[string]string, len(cfg.Peers)),
+		peerHashSeen:   make(map[string]time.Time, len(cfg.Peers)),
+		peerDriftSig:   make(map[string]string, len(cfg.Peers)),
+		peerConns:      make(map[string]*quic.Conn, len(cfg.Peers)),
+		peerUDPs:       make(map[string]*net.UDPConn, len(cfg.Peers)),
+		peerTrs:        make(map[string]*quic.Transport, len(cfg.Peers)),
 	}, nil
 }
 
@@ -213,35 +239,141 @@ func (h *haManager) leadership() (role string, isLeader bool, leaderID string, t
 	return h.role, h.role == HARoleLeader, h.leaderID, h.term
 }
 
+func (h *haManager) localConfigHash() string {
+	if h.hooks.configHash == nil {
+		return ""
+	}
+	return h.hooks.configHash()
+}
+
+func (h *haManager) recordPeerHashLocked(peerID, peerHash, localHash string, now time.Time) (haDriftLog, bool) {
+	if peerID == "" || peerID == h.cfg.ID || !h.knownPeers[peerID] || peerHash == "" {
+		return haDriftLog{}, false
+	}
+	h.peerConfigHash[peerID] = peerHash
+	h.peerHashSeen[peerID] = now
+
+	if localHash == "" {
+		return haDriftLog{}, false
+	}
+	if peerHash != localHash {
+		sig := localHash + "|" + peerHash
+		if h.peerDriftSig[peerID] != sig {
+			h.peerDriftSig[peerID] = sig
+			return haDriftLog{peerID: peerID, localHash: localHash, peerHash: peerHash}, true
+		}
+		return haDriftLog{}, false
+	}
+	if h.peerDriftSig[peerID] != "" {
+		delete(h.peerDriftSig, peerID)
+		return haDriftLog{peerID: peerID, localHash: localHash, resolved: true}, true
+	}
+	return haDriftLog{}, false
+}
+
+func (h *haManager) emitDriftLogs(logs []haDriftLog) {
+	for _, ev := range logs {
+		if ev.resolved {
+			h.logger.Info("HA config drift resolved with peer",
+				"peer_id", ev.peerID,
+				"config_hash", shortConfigHash(ev.localHash),
+			)
+			continue
+		}
+		h.logger.Warn("HA config drift detected with peer",
+			"peer_id", ev.peerID,
+			"local_hash", shortConfigHash(ev.localHash),
+			"peer_hash", shortConfigHash(ev.peerHash),
+		)
+	}
+}
+
+func (h *haManager) onConfigHashChanged() {
+	if !h.cfg.Enabled {
+		return
+	}
+	localHash := h.localConfigHash()
+	now := time.Now()
+	var logs []haDriftLog
+	isLeader := false
+
+	h.mu.Lock()
+	for _, p := range h.cfg.Peers {
+		seen := h.peerHashSeen[p.ID]
+		if seen.IsZero() || now.Sub(seen) >= h.lease {
+			continue
+		}
+		peerHash := h.peerConfigHash[p.ID]
+		if peerHash == "" {
+			continue
+		}
+		if localHash == "" {
+			continue
+		}
+		if peerHash != localHash {
+			sig := localHash + "|" + peerHash
+			if h.peerDriftSig[p.ID] != sig {
+				h.peerDriftSig[p.ID] = sig
+				logs = append(logs, haDriftLog{peerID: p.ID, localHash: localHash, peerHash: peerHash})
+			}
+		} else if h.peerDriftSig[p.ID] != "" {
+			delete(h.peerDriftSig, p.ID)
+			logs = append(logs, haDriftLog{peerID: p.ID, localHash: localHash, resolved: true})
+		}
+	}
+	isLeader = h.role == HARoleLeader
+	h.mu.Unlock()
+
+	h.emitDriftLogs(logs)
+	if isLeader {
+		h.forceHB.Store(true)
+		h.wake()
+	}
+}
+
 func (h *haManager) snapshot() HASnapshot {
+	localHash := h.localConfigHash()
 	if !h.cfg.Enabled {
 		return HASnapshot{
-			Enabled: false,
-			Role:    HARoleStandalone,
+			Enabled:    false,
+			Role:       HARoleStandalone,
+			ConfigHash: localHash,
 		}
 	}
 	now := time.Now()
 	h.mu.RLock()
 	snap := HASnapshot{
-		Enabled:  true,
-		ID:       h.cfg.ID,
-		Role:     h.role,
-		LeaderID: h.leaderID,
-		Term:     h.term,
-		Quorum:   h.quorum,
-		Priority: h.cfg.Priority,
-		Peers:    make([]HAPeerStatus, 0, len(h.cfg.Peers)),
+		Enabled:    true,
+		ID:         h.cfg.ID,
+		Role:       h.role,
+		LeaderID:   h.leaderID,
+		Term:       h.term,
+		Quorum:     h.quorum,
+		Priority:   h.cfg.Priority,
+		ConfigHash: localHash,
+		Peers:      make([]HAPeerStatus, 0, len(h.cfg.Peers)),
 	}
 	for _, p := range h.cfg.Peers {
 		seen := h.peerSeen[p.ID]
 		healthy := !seen.IsZero() && now.Sub(seen) < h.lease
-		snap.Peers = append(snap.Peers, HAPeerStatus{
+		ps := HAPeerStatus{
 			ID:       p.ID,
 			Addr:     p.Addr,
 			Priority: p.Priority,
 			Healthy:  healthy,
 			LastSeen: seen,
-		})
+		}
+		hashSeen := h.peerHashSeen[p.ID]
+		if !hashSeen.IsZero() && now.Sub(hashSeen) < h.lease {
+			if ph := h.peerConfigHash[p.ID]; ph != "" {
+				ps.ConfigHash = ph
+				if localHash != "" && ph != localHash {
+					ps.ConfigDrift = true
+					snap.ConfigDrift = true
+				}
+			}
+		}
+		snap.Peers = append(snap.Peers, ps)
 	}
 	h.mu.RUnlock()
 	return snap
@@ -304,7 +436,7 @@ func (h *haManager) runLoop() {
 		h.mu.RUnlock()
 
 		if role == HARoleLeader {
-			if lastHB.IsZero() || now.Sub(lastHB) >= h.heartbeat {
+			if h.forceHB.Swap(false) || lastHB.IsZero() || now.Sub(lastHB) >= h.heartbeat {
 				lastHB = now
 				h.sendHeartbeats()
 			}
@@ -505,12 +637,26 @@ func (h *haManager) checkLeaderQuorum(now time.Time) {
 }
 
 func (h *haManager) sendHeartbeats() {
+	now := time.Now()
 	h.mu.RLock()
 	if h.role != HARoleLeader {
 		h.mu.RUnlock()
 		return
 	}
 	term := h.term
+	var peerHashes map[string]string
+	for _, p := range h.cfg.Peers {
+		seen := h.peerHashSeen[p.ID]
+		if seen.IsZero() || now.Sub(seen) >= h.lease {
+			continue
+		}
+		if ph := h.peerConfigHash[p.ID]; ph != "" {
+			if peerHashes == nil {
+				peerHashes = make(map[string]string, len(h.cfg.Peers))
+			}
+			peerHashes[p.ID] = ph
+		}
+	}
 	h.mu.RUnlock()
 
 	var epoch uint64
@@ -521,12 +667,15 @@ func (h *haManager) sendHeartbeats() {
 	if h.hooks.manualDrains != nil {
 		drains = h.hooks.manualDrains()
 	}
+	localHash := h.localConfigHash()
 	hb := control.HAHeartbeat{
-		Term:         term,
-		LeaderID:     h.cfg.ID,
-		Priority:     h.cfg.Priority,
-		Epoch:        epoch,
-		ManualDrains: drains,
+		Term:             term,
+		LeaderID:         h.cfg.ID,
+		Priority:         h.cfg.Priority,
+		Epoch:            epoch,
+		ManualDrains:     drains,
+		ConfigHash:       localHash,
+		PeerConfigHashes: peerHashes,
 	}
 
 	rpcTimeout := min(h.heartbeat, 1*time.Second)
@@ -543,19 +692,26 @@ func (h *haManager) sendHeartbeats() {
 			if err != nil {
 				return
 			}
-			now := time.Now()
+			respNow := time.Now()
 			h.mu.Lock()
-			h.peerSeen[peer.ID] = now
+			h.peerSeen[peer.ID] = respNow
+			driftLog, hasDriftLog := h.recordPeerHashLocked(peer.ID, resp.ConfigHash, localHash, respNow)
 			if resp.Term > h.term {
 				newTerm := resp.Term
 				h.mu.Unlock()
+				if hasDriftLog {
+					h.emitDriftLogs([]haDriftLog{driftLog})
+				}
 				h.demote(newTerm, "", "saw higher term in heartbeat resp", h.heartbeat)
 				return
 			}
 			if resp.OK && h.role == HARoleLeader && h.term == term {
-				h.peerAck[peer.ID] = now
+				h.peerAck[peer.ID] = respNow
 			}
 			h.mu.Unlock()
+			if hasDriftLog {
+				h.emitDriftLogs([]haDriftLog{driftLog})
+			}
 		})
 	}
 	wg.Wait()
@@ -714,13 +870,25 @@ func (h *haManager) handleVoteReq(req control.HAVoteReq) control.HAVoteResp {
 
 func (h *haManager) handleHeartbeat(req control.HAHeartbeat) control.HAHeartbeatResp {
 	now := time.Now()
+	localHash := h.localConfigHash()
+	var driftLogs []haDriftLog
+
 	h.mu.Lock()
 	h.peerSeen[req.LeaderID] = now
 
 	if req.Term < h.term {
-		resp := control.HAHeartbeatResp{Term: h.term, FromID: h.cfg.ID, OK: false}
+		resp := control.HAHeartbeatResp{Term: h.term, FromID: h.cfg.ID, OK: false, ConfigHash: localHash}
 		h.mu.Unlock()
 		return resp
+	}
+
+	if ev, ok := h.recordPeerHashLocked(req.LeaderID, req.ConfigHash, localHash, now); ok {
+		driftLogs = append(driftLogs, ev)
+	}
+	for peerID, peerHash := range req.PeerConfigHashes {
+		if ev, ok := h.recordPeerHashLocked(peerID, peerHash, localHash, now); ok {
+			driftLogs = append(driftLogs, ev)
+		}
 	}
 
 	wasLeader := h.role == HARoleLeader
@@ -732,9 +900,10 @@ func (h *haManager) handleHeartbeat(req control.HAHeartbeat) control.HAHeartbeat
 	if wasLeader {
 		clear(h.peerAck)
 	}
-	resp := control.HAHeartbeatResp{Term: h.term, FromID: h.cfg.ID, OK: true}
+	resp := control.HAHeartbeatResp{Term: h.term, FromID: h.cfg.ID, OK: true, ConfigHash: localHash}
 	h.mu.Unlock()
 
+	h.emitDriftLogs(driftLogs)
 	if wasLeader && h.hooks.onRoleChange != nil {
 		h.hooks.onRoleChange(false, req.LeaderID, req.Term)
 	}

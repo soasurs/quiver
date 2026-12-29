@@ -391,3 +391,265 @@ func TestHALeaderDisruptionGuardAndStandbyColdStart(t *testing.T) {
 		t.Fatalf("expected cold-start standby RegisterResp (ha_role=standby, is_leader=false, leader_id=\"\", no peers), got %+v", regResp)
 	}
 }
+
+func TestCanonicalConfigHashDeterminism(t *testing.T) {
+	basePolicy := pce.DefaultPolicy()
+	baseNodes := []pce.NodeSpec{
+		{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444", Prefixes: []string{"10.200.1.0/24", "fd20:200:1::/48"}},
+		{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444", Prefixes: []string{"10.200.2.0/24"}},
+		{NodeID: 101, Name: "relay-1", Role: control.RoleRelay, Endpoint: "198.51.100.1:9444"},
+	}
+	baseLinks := []pce.LinkSpec{
+		{Dialer: 1, Listener: 2},
+		{Dialer: 101, Listener: 1},
+		{Dialer: 101, Listener: 2},
+	}
+	basePoliciesMap, err := pce.ValidatePathPolicies([]pce.PathPolicy{
+		{SrcNode: 1, DstNode: 2, Via: []uint8{101}, Mode: pce.PathPolicyPrefer},
+	})
+	if err != nil {
+		t.Fatalf("ValidatePathPolicies base: %v", err)
+	}
+	var basePolicies []pce.PathPolicy
+	for _, pp := range basePoliciesMap {
+		basePolicies = append(basePolicies, pp)
+	}
+	baseRevoked, err := pki.ParseSerialSet([]string{"0xAABB", "00:11:22"})
+	if err != nil {
+		t.Fatalf("ParseSerialSet base: %v", err)
+	}
+	var baseRevList []string
+	for s := range baseRevoked {
+		baseRevList = append(baseRevList, s)
+	}
+
+	h1 := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, basePolicies, baseRevokedSlice(baseRevList))
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-char sha256 hex digest, got %q", h1)
+	}
+
+	// Reordered slices, zero-value Policy (fills defaults), reversed canonical PathPolicy,
+	// unmasked CIDR prefixes, and differently formatted revoked serials must yield the exact same hash.
+	reorderedNodes := []pce.NodeSpec{
+		{NodeID: 101, Name: "relay-1", Role: control.RoleRelay, Endpoint: "198.51.100.1:9444"},
+		{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444", Prefixes: []string{"10.200.2.5/24"}},
+		{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444", Prefixes: []string{" fd20:200:1::1/48 ", "10.200.1.9/24"}},
+	}
+	reorderedLinks := []pce.LinkSpec{
+		{Dialer: 101, Listener: 2},
+		{Dialer: 101, Listener: 1},
+		{Dialer: 1, Listener: 2},
+	}
+	revPoliciesMap, err := pce.ValidatePathPolicies([]pce.PathPolicy{
+		{SrcNode: 2, DstNode: 1, Via: []uint8{101}, Mode: ""},
+	})
+	if err != nil {
+		t.Fatalf("ValidatePathPolicies rev: %v", err)
+	}
+	var revPolicies []pce.PathPolicy
+	for _, pp := range revPoliciesMap {
+		revPolicies = append(revPolicies, pp)
+	}
+	revRevoked, err := pki.ParseSerialSet([]string{"001122", "aa:bb"})
+	if err != nil {
+		t.Fatalf("ParseSerialSet rev: %v", err)
+	}
+	var revRevList []string
+	for s := range revRevoked {
+		revRevList = append(revRevList, s)
+	}
+	h2 := computeClusterConfigHash(pce.Policy{}, reorderedNodes, reorderedLinks, revPolicies, baseRevokedSlice(revRevList))
+	if h1 != h2 {
+		t.Fatalf("expected canonical identical hash, got h1=%s h2=%s", h1, h2)
+	}
+
+	// Mutating any cluster-relevant field must change the hash.
+	changedPolicy := basePolicy
+	changedPolicy.MaxLossPct = 20.0
+	if h := computeClusterConfigHash(changedPolicy, baseNodes, baseLinks, basePolicies, baseRevList); h == h1 {
+		t.Fatal("expected policy change to alter config hash")
+	}
+	changedNodes := append([]pce.NodeSpec(nil), baseNodes...)
+	changedNodes[0].QuotaPenalty = 5.0
+	if h := computeClusterConfigHash(basePolicy, changedNodes, baseLinks, basePolicies, baseRevList); h == h1 {
+		t.Fatal("expected node change to alter config hash")
+	}
+	changedLinks := append([]pce.LinkSpec(nil), baseLinks...)
+	changedLinks[0].Endpoint = "203.0.113.2:9999"
+	if h := computeClusterConfigHash(basePolicy, baseNodes, changedLinks, basePolicies, baseRevList); h == h1 {
+		t.Fatal("expected link change to alter config hash")
+	}
+	if h := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, nil, baseRevList); h == h1 {
+		t.Fatal("expected path_policy change to alter config hash")
+	}
+	if h := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, basePolicies, append(baseRevList, "deadbeef")); h == h1 {
+		t.Fatal("expected revoked_serials change to alter config hash")
+	}
+}
+
+func baseRevokedSlice(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func TestHAConfigDriftDetectionAndResolution(t *testing.T) {
+	servers, _, caPEM, _, ctrlCert, ctrlKey := startHACluster(t, 800, 150)
+	leader := waitForSingleLeader(t, servers[:], 4*time.Second)
+
+	baseNodes := []pce.NodeSpec{
+		{NodeID: 1, Name: "ov-1", Role: control.RoleOversea, Endpoint: "203.0.113.1:9444"},
+		{NodeID: 2, Name: "ov-2", Role: control.RoleOversea, Endpoint: "203.0.113.2:9444"},
+	}
+	baseLinks := []pce.LinkSpec{{Dialer: 1, Listener: 2}}
+	baseHash := servers[0].ConfigHash()
+	if baseHash == "" {
+		t.Fatal("expected non-empty initial ConfigHash")
+	}
+
+	// Wait until all 3 controllers have exchanged matching hashes.
+	deadline := time.Now().Add(3 * time.Second)
+	allSeen := false
+	for time.Now().Before(deadline) {
+		ok := true
+		for _, srv := range servers {
+			snap := srv.HASnapshot()
+			if snap.ConfigDrift || snap.ConfigHash != baseHash {
+				ok = false
+				break
+			}
+			for _, p := range snap.Peers {
+				if p.ConfigHash != baseHash || p.ConfigDrift {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			allSeen = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !allSeen {
+		t.Fatal("expected all 3 controllers to converge on matching ConfigHash with no drift")
+	}
+
+	// Runtime manual drain on leader must NOT trigger config drift.
+	leaderBase := "http://" + leader.HTTPAddr().String()
+	drainResp, err := http.Post(leaderBase+"/api/nodes/1/drain", "application/json", strings.NewReader(`{"drain":true,"reason":"test"}`))
+	if err != nil || drainResp.StatusCode != http.StatusOK {
+		t.Fatalf("drain request failed: resp=%v err=%v", drainResp, err)
+	}
+	drainResp.Body.Close()
+	time.Sleep(250 * time.Millisecond)
+	for _, srv := range servers {
+		if snap := srv.HASnapshot(); snap.ConfigDrift {
+			t.Fatalf("runtime drain caused false config drift on %s: %+v", snap.ID, snap)
+		}
+	}
+
+	// Reload ctrl-a with a modified policy -> all 3 must report drift while quorum stays intact.
+	newPolicy := pce.DefaultPolicy()
+	newPolicy.MaxLossPct = 25.0
+	reloadOpts := ReloadOptions{
+		CAPEM:        caPEM,
+		CertPEM:      ctrlCert,
+		KeyPEM:       ctrlKey,
+		Policy:       newPolicy,
+		Nodes:        baseNodes,
+		AllowedLinks: baseLinks,
+	}
+	resA, err := servers[0].Reload(reloadOpts)
+	if err != nil {
+		t.Fatalf("ctrl-a reload: %v", err)
+	}
+	if resA.ConfigHash == "" || resA.ConfigHash == baseHash {
+		t.Fatalf("expected new ConfigHash after reload, got %q (base %q)", resA.ConfigHash, baseHash)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if servers[0].HASnapshot().ConfigDrift && servers[1].HASnapshot().ConfigDrift && servers[2].HASnapshot().ConfigDrift {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for i, srv := range servers {
+		if !srv.HASnapshot().ConfigDrift {
+			t.Fatalf("expected controller[%d] to report ConfigDrift=true, got %+v", i, srv.HASnapshot())
+		}
+	}
+	if !servers[0].IsLeader() {
+		t.Fatal("advisory config drift must not disrupt active leader quorum")
+	}
+
+	// Verify /api/topology surfaces config_hash and config_drift.
+	topoResp, err := http.Get("http://" + servers[0].HTTPAddr().String() + "/api/topology")
+	if err != nil || topoResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/topology failed: resp=%v err=%v", topoResp, err)
+	}
+	var topoBody struct {
+		HA HASnapshot `json:"ha"`
+	}
+	if err := json.UnmarshalRead(topoResp.Body, &topoBody); err != nil {
+		t.Fatalf("decode topology: %v", err)
+	}
+	topoResp.Body.Close()
+	if !topoBody.HA.ConfigDrift || topoBody.HA.ConfigHash != resA.ConfigHash {
+		t.Fatalf("unexpected /api/topology ha snapshot: %+v", topoBody.HA)
+	}
+
+	// Reload ctrl-b to match ctrl-a -> ctrl-b should STILL see ctrl-c drifted via relayed PeerConfigHashes.
+	if _, err := servers[1].Reload(reloadOpts); err != nil {
+		t.Fatalf("ctrl-b reload: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	relayedSeen := false
+	for time.Now().Before(deadline) {
+		snapA := servers[0].HASnapshot()
+		snapB := servers[1].HASnapshot()
+		aMatchesB := false
+		aDriftsC := false
+		for _, p := range snapA.Peers {
+			if p.ID == "ctrl-b" && !p.ConfigDrift && p.ConfigHash == resA.ConfigHash {
+				aMatchesB = true
+			}
+			if p.ID == "ctrl-c" && p.ConfigDrift && p.ConfigHash == baseHash {
+				aDriftsC = true
+			}
+		}
+		bDriftsC := false
+		for _, p := range snapB.Peers {
+			if p.ID == "ctrl-c" && p.ConfigDrift && p.ConfigHash == baseHash {
+				bDriftsC = true
+			}
+		}
+		if aMatchesB && aDriftsC && bDriftsC {
+			relayedSeen = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !relayedSeen {
+		t.Fatalf("expected relayed sibling drift visibility: A=%+v B=%+v", servers[0].HASnapshot(), servers[1].HASnapshot())
+	}
+
+	// Reload ctrl-c to match -> all 3 clear drift.
+	if _, err := servers[2].Reload(reloadOpts); err != nil {
+		t.Fatalf("ctrl-c reload: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	cleared := false
+	for time.Now().Before(deadline) {
+		if !servers[0].HASnapshot().ConfigDrift && !servers[1].HASnapshot().ConfigDrift && !servers[2].HASnapshot().ConfigDrift {
+			cleared = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !cleared {
+		t.Fatalf("expected drift cleared across all 3 controllers: A=%+v B=%+v C=%+v",
+			servers[0].HASnapshot(), servers[1].HASnapshot(), servers[2].HASnapshot())
+	}
+}

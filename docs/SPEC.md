@@ -150,7 +150,7 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
 | `fib_ack` | Agent → Ctrl | After FIB apply | Confirms converged `epoch` |
 | `node_drain` | Agent → Ctrl / API | Maintenance | Drain or undrain a node (`MsgNodeDrain` on QUIC stream restricted to self: `nd.NodeID == reg.NodeID`) |
 | `ha_vote_req` / `ha_vote_resp` | Ctrl ↔ Ctrl | Election (`quiver-ha-v1`) | Priority-weighted quorum election with leader-lease disruption guard |
-| `ha_heartbeat` / `ha_heartbeat_resp` | Leader ↔ Peer | Every `heartbeat_ms` (`1500ms`) | Quorum lease renewal, epoch sync, and manual drain state replication |
+| `ha_heartbeat` / `ha_heartbeat_resp` | Leader ↔ Peer | Every `heartbeat_ms` (`1500ms`) | Quorum lease renewal, epoch sync, manual drain state replication, and canonical `config_hash` / `peer_config_hashes` drift check |
 | `ha_step_down` | Leader → Peers | Shutdown / API | Voluntary leadership handoff without waiting for lease expiry |
 
 - **Authoritative Registration:** When `controller.json` defines `nodes`, unknown `NodeID`s are rejected and static `name`, `role`, `prefixes`, and `endpoint` fields cannot be overwritten by agents.
@@ -163,6 +163,7 @@ Runs over a single persistent bidirectional QUIC stream between each Agent and t
 - **Quorum:** `(1 + len(peers)) / 2 + 1`. Leaders step down automatically if quorum heartbeats lapse beyond `lease_ms` (`6000ms` default), preventing split-brain.
 - **Priority Election & Disruption Guard:** Higher `priority` values wait a shorter election offset after lease expiry so preferred controllers win healthy elections. Voters refuse vote requests while an active leader lease is valid.
 - **Hot Standbys:** Standbys accept agent connections, maintain warm link/PCE state for dashboard visibility, and receive replicated `manual_drains` and monotonic `epoch` values via heartbeats, but never advance the global epoch or emit `peer_sync`/`fib_push` until promoted.
+- **Advisory Config Hash Drift Detection:** Each controller computes a canonical SHA-256 `config_hash` over cluster-wide static config (`policy`, `nodes`, `allowed_links`, `path_policies`, `revoked_serials` — excluding per-controller listen/HA/auth settings and runtime drain state). Leaders and standbys exchange `config_hash` on every heartbeat (with leaders relaying fresh `peer_config_hashes` so standbys also detect sibling drift). Mismatches trigger edge-triggered warnings and set `config_drift: true` in `/api/topology` and the dashboard without blocking heartbeats or quorum during rolling reloads.
 - **Multi-Controller Agents:** Agents accept `controllers` (one entry per **controller instance**, where `addrs` lists redundant paths such as primary relay, backup relay, or direct access to reach that same controller) and `control_relays` (multiple transparent UDP relay listeners), connecting concurrently to all controllers simultaneously while fanning out urgent link notifications and graceful-shutdown drains.
 
 ---
