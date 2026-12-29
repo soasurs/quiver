@@ -52,6 +52,7 @@ type agentCtrlSession struct {
 
 // Agent runs either as an Edge node (with TUN + source-routing FIB) or a Relay node (zero-TUN).
 type Agent struct {
+	reloadMu     sync.Mutex
 	cfgMu        sync.RWMutex
 	cfg          Config
 	opts         Options
@@ -271,6 +272,8 @@ func (a *Agent) Start() {
 // Reload validates and hot-swaps reloadable agent config, port forwards, identity PEMs,
 // and CRL without exiting or interrupting active forwarding sessions.
 func (a *Agent) Reload(cfg Config, caPEM, certPEM, keyPEM []byte) error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
 	if len(caPEM) == 0 || len(certPEM) == 0 || len(keyPEM) == 0 {
 		return errors.New("agent: reload requires CA, cert, and key PEMs")
 	}

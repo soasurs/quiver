@@ -695,7 +695,8 @@ func (h *haManager) sendHeartbeats() {
 			respNow := time.Now()
 			h.mu.Lock()
 			h.peerSeen[peer.ID] = respNow
-			driftLog, hasDriftLog := h.recordPeerHashLocked(peer.ID, resp.ConfigHash, localHash, respNow)
+			curLocalHash := h.localConfigHash()
+			driftLog, hasDriftLog := h.recordPeerHashLocked(peer.ID, resp.ConfigHash, curLocalHash, respNow)
 			if resp.Term > h.term {
 				newTerm := resp.Term
 				h.mu.Unlock()
@@ -886,6 +887,9 @@ func (h *haManager) handleHeartbeat(req control.HAHeartbeat) control.HAHeartbeat
 		driftLogs = append(driftLogs, ev)
 	}
 	for peerID, peerHash := range req.PeerConfigHashes {
+		if peerID == req.LeaderID {
+			continue
+		}
 		if ev, ok := h.recordPeerHashLocked(peerID, peerHash, localHash, now); ok {
 			driftLogs = append(driftLogs, ev)
 		}

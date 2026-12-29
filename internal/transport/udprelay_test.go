@@ -258,4 +258,45 @@ func TestUDPRelayUpdateConfig(t *testing.T) {
 	if cnt > 2 {
 		t.Fatalf("expected active sessions <= 2 after shrink, got %d", cnt)
 	}
+
+	// Rapidly toggle targets while packets are actively flowing (verified under -race).
+	targetA := echoA.LocalAddr().(*net.UDPAddr).AddrPort()
+	targetB := echoB.LocalAddr().(*net.UDPAddr).AddrPort()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 20 {
+			if i%2 == 0 {
+				relay.UpdateResolvedConfig(targetA, 30*time.Second, 4)
+			} else {
+				relay.UpdateResolvedConfig(targetB, 30*time.Second, 4)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	for range 40 {
+		_, _ = c1.Write([]byte("race"))
+		time.Sleep(time.Millisecond)
+	}
+	<-done
+	relay.UpdateResolvedConfig(targetB, 30*time.Second, 4)
+	if _, err := c1.Write([]byte("final")); err != nil {
+		t.Fatalf("write final: %v", err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 128)
+	gotFinal := false
+	for {
+		n, err := c1.Read(buf)
+		if err != nil {
+			t.Fatalf("waiting for B:final: %v", err)
+		}
+		if string(buf[:n]) == "B:final" {
+			gotFinal = true
+			break
+		}
+	}
+	if !gotFinal {
+		t.Fatal("did not receive B:final after concurrent target toggles")
+	}
 }

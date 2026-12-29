@@ -411,3 +411,64 @@ func TestManagerReloadLifecycle(t *testing.T) {
 		t.Fatal("expected keepConn closed after rule removal")
 	}
 }
+
+func TestMatchesListenKeyWildcard(t *testing.T) {
+	if !matchesListenKey("[::]:18080", "[::]:18080", ":18080") {
+		t.Fatal("expected :18080 to match bound [::]:18080")
+	}
+	if !matchesListenKey(":18080", "[::]:18080", "[::]:18080") {
+		t.Fatal("expected [::]:18080 to match bound [::]:18080")
+	}
+	if matchesListenKey("127.0.0.1:18080", "127.0.0.1:18080", ":18080") {
+		t.Fatal("must not match specific loopback listener with wildcard :18080")
+	}
+	if matchesListenKey("[::]:18080", "[::]:18080", ":18081") {
+		t.Fatal("must not match different port")
+	}
+}
+
+func TestManagerReloadProtoNarrowing(t *testing.T) {
+	tcpEcho := startTaggedTCPEcho(t, "T")
+	udpEcho := startTaggedUDPEcho(t, "U")
+	listenAddr := reservePort(t)
+
+	mgr, err := NewManager([]Rule{
+		{Name: "both", Listen: listenAddr, Target: tcpEcho.Addr().String(), Proto: "tcp"},
+		{Name: "both-u", Listen: listenAddr, Target: udpEcho.LocalAddr().String(), Proto: "udp"},
+	}, 0, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.Start()
+	defer mgr.Close()
+
+	// Open active TCP connection and ensure switching rule proto to tcp-only keeps TCP alive while closing UDP.
+	c, err := net.DialTimeout("tcp", listenAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer c.Close()
+
+	if err := mgr.Reload([]Rule{
+		{Name: "both", Listen: listenAddr, Target: tcpEcho.Addr().String(), Proto: "tcp+udp"},
+	}); err != nil {
+		t.Fatalf("Reload tcp+udp: %v", err)
+	}
+	if err := mgr.Reload([]Rule{
+		{Name: "both", Listen: listenAddr, Target: tcpEcho.Addr().String(), Proto: "tcp"},
+	}); err != nil {
+		t.Fatalf("Reload narrow to tcp: %v", err)
+	}
+	if len(mgr.TCPAddrs()) != 1 || len(mgr.UDPAddrs()) != 0 {
+		t.Fatalf("expected 1 TCP and 0 UDP after narrowing, got tcp=%d udp=%d", len(mgr.TCPAddrs()), len(mgr.UDPAddrs()))
+	}
+	if _, err := c.Write([]byte("ok")); err != nil {
+		t.Fatalf("tcp write after narrow: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	n, err := c.Read(buf)
+	if err != nil || string(buf[:n]) != "T:ok" {
+		t.Fatalf("existing tcp conn disrupted: got=%q err=%v", buf[:n], err)
+	}
+}

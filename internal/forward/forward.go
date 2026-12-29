@@ -36,10 +36,11 @@ type Rule struct {
 }
 
 type normalizedRule struct {
-	rule      Rule
-	key       string
-	ephemeral bool
-	idle      time.Duration
+	rule        Rule
+	key         string
+	ephemeral   bool
+	idle        time.Duration
+	resolvedUDP netip.AddrPort
 }
 
 type tcpForwarder struct {
@@ -65,7 +66,7 @@ func (tf *tcpForwarder) snapshotRule() Rule {
 func (tf *tcpForwarder) updateRule(r Rule) bool {
 	tf.mu.Lock()
 	defer tf.mu.Unlock()
-	changed := tf.rule != r
+	changed := tf.rule.Name != r.Name || tf.rule.Target != r.Target || tf.rule.MaxTCPConns != r.MaxTCPConns
 	tf.rule = r
 	tf.limit = r.MaxTCPConns
 	return changed
@@ -131,6 +132,16 @@ func canonicalListenKey(addr string) (key string, ephemeral bool, err error) {
 	return net.JoinHostPort(host, port), false, nil
 }
 
+func matchesListenKey(exKey, exBoundKey, wantKey string) bool {
+	if exKey == wantKey || exBoundKey == wantKey {
+		return true
+	}
+	if host, port, err := net.SplitHostPort(wantKey); err == nil && host == "" {
+		return exBoundKey == net.JoinHostPort("::", port)
+	}
+	return false
+}
+
 func validateAndNormalizeRules(rules []Rule) (tcpRules, udpRules []normalizedRule, err error) {
 	seenTCP := make(map[string]bool, len(rules))
 	seenUDP := make(map[string]bool, len(rules))
@@ -174,7 +185,8 @@ func validateAndNormalizeRules(rules []Rule) (tcpRules, udpRules []normalizedRul
 		}
 
 		if proto == "udp" || proto == "tcp+udp" {
-			if _, err := net.ResolveUDPAddr("udp", r.Target); err != nil {
+			resolved, err := net.ResolveUDPAddr("udp", r.Target)
+			if err != nil {
 				return nil, nil, fmt.Errorf("forward: rule[%d] invalid UDP target %q: %w", i, r.Target, err)
 			}
 			if !ephemeral {
@@ -192,10 +204,11 @@ func validateAndNormalizeRules(rules []Rule) (tcpRules, udpRules []normalizedRul
 				nr.MaxUDPSessions = defaultMaxUDPSessions
 			}
 			udpRules = append(udpRules, normalizedRule{
-				rule:      nr,
-				key:       key,
-				ephemeral: ephemeral,
-				idle:      idle,
+				rule:        nr,
+				key:         key,
+				ephemeral:   ephemeral,
+				idle:        idle,
+				resolvedUDP: resolved.AddrPort(),
 			})
 		}
 	}
@@ -376,7 +389,7 @@ func (m *Manager) Reload(rules []Rule) error {
 				if matchedTCP[j] {
 					continue
 				}
-				if ex.key == nr.key || ex.boundKey == nr.key {
+				if matchesListenKey(ex.key, ex.boundKey, nr.key) {
 					matchedTCP[j] = true
 					match = ex
 					break
@@ -401,7 +414,7 @@ func (m *Manager) Reload(rules []Rule) error {
 				if matchedUDP[j] {
 					continue
 				}
-				if ex.key == nr.key || ex.boundKey == nr.key {
+				if matchesListenKey(ex.key, ex.boundKey, nr.key) {
 					matchedUDP[j] = true
 					match = ex
 					break
@@ -443,16 +456,18 @@ func (m *Manager) Reload(rules []Rule) error {
 	updatedUDP := 0
 	for i, item := range udpPlan {
 		if item.existing != nil {
-			if item.existing.rule != item.nr.rule || item.existing.idle != item.nr.idle {
-				if err := item.existing.relay.UpdateConfig(item.nr.rule.Target, item.nr.idle, item.nr.rule.MaxUDPSessions); err != nil {
-					m.logger.Warn("UDP forwarder in-place update failed", "name", item.nr.rule.Name, "listen", item.nr.rule.Listen, "err", err)
-				} else {
-					item.existing.rule = item.nr.rule
-					item.existing.idle = item.nr.idle
-					updatedUDP++
-				}
+			ex := item.existing
+			changed := ex.rule.Name != item.nr.rule.Name ||
+				ex.rule.Target != item.nr.rule.Target ||
+				ex.idle != item.nr.idle ||
+				ex.rule.MaxUDPSessions != item.nr.rule.MaxUDPSessions
+			if changed {
+				ex.relay.UpdateResolvedConfig(item.nr.resolvedUDP, item.nr.idle, item.nr.rule.MaxUDPSessions)
+				updatedUDP++
 			}
-			nextUDP[i] = item.existing
+			ex.rule = item.nr.rule
+			ex.idle = item.nr.idle
+			nextUDP[i] = ex
 		}
 	}
 	for k, uf := range addedUDP {

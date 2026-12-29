@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -423,7 +424,7 @@ func TestCanonicalConfigHashDeterminism(t *testing.T) {
 		baseRevList = append(baseRevList, s)
 	}
 
-	h1 := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, basePolicies, baseRevokedSlice(baseRevList))
+	h1 := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, basePolicies, slices.Clone(baseRevList))
 	if len(h1) != 64 {
 		t.Fatalf("expected 64-char sha256 hex digest, got %q", h1)
 	}
@@ -458,7 +459,7 @@ func TestCanonicalConfigHashDeterminism(t *testing.T) {
 	for s := range revRevoked {
 		revRevList = append(revRevList, s)
 	}
-	h2 := computeClusterConfigHash(pce.Policy{}, reorderedNodes, reorderedLinks, revPolicies, baseRevokedSlice(revRevList))
+	h2 := computeClusterConfigHash(pce.Policy{}, reorderedNodes, reorderedLinks, revPolicies, slices.Clone(revRevList))
 	if h1 != h2 {
 		t.Fatalf("expected canonical identical hash, got h1=%s h2=%s", h1, h2)
 	}
@@ -485,12 +486,6 @@ func TestCanonicalConfigHashDeterminism(t *testing.T) {
 	if h := computeClusterConfigHash(basePolicy, baseNodes, baseLinks, basePolicies, append(baseRevList, "deadbeef")); h == h1 {
 		t.Fatal("expected revoked_serials change to alter config hash")
 	}
-}
-
-func baseRevokedSlice(in []string) []string {
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
 }
 
 func TestHAConfigDriftDetectionAndResolution(t *testing.T) {
